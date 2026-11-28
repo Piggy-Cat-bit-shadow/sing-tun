@@ -305,6 +305,39 @@ type goFlowDirectory struct {
 	listeners  map[netip.AddrPort]*GoListener
 	tcpLocals  map[netip.AddrPort]uint32
 	reserved   map[goPortKey]struct{}
+	// flowsHighWater is the largest len(flows) seen since the last rebuild. flows is a Go map,
+	// and a Go map never gives its bucket array back when entries are deleted, so without this a
+	// burst of short flows leaves the stack holding buckets sized for the peak. It is written
+	// under access like every other field here.
+	flowsHighWater int
+}
+
+// flowsDueLocked reports whether flows has drained far enough below its high-water to be worth
+// rebuilding. It is the same hysteresis ForwardStage.shrinkTable uses for the dispatcher table:
+// rebuild only once the table is down to a quarter of the peak it reached, so a steady load
+// oscillating near the peak never triggers it. The caller must hold access.
+func (d *goFlowDirectory) flowsDueLocked() bool {
+	if d.flowsHighWater < flowTableRebuildFloor {
+		return false
+	}
+	return len(d.flows)*flowTableRebuildRatio <= d.flowsHighWater
+}
+
+// rebuildFlowsLocked re-inserts the live entries into a new map and hands the old bucket array
+// back to the runtime. The connections themselves are untouched: same pointers, same NAT
+// reservations, same deadlines. It returns the rebuilt map, or nil when the hysteresis says no.
+// The caller must hold access and must repoint every alias of the old map.
+func (d *goFlowDirectory) rebuildFlowsLocked() map[flowKey]*GoConn {
+	if !d.flowsDueLocked() {
+		return nil
+	}
+	rebuilt := make(map[flowKey]*GoConn, len(d.flows))
+	for key, conn := range d.flows {
+		rebuilt[key] = conn
+	}
+	d.flows = rebuilt
+	d.flowsHighWater = len(rebuilt)
+	return rebuilt
 }
 
 func (d *goFlowDirectory) reservedLocked(protocol uint8, local netip.AddrPort) bool {
@@ -377,6 +410,9 @@ func (d *goFlowDirectory) insertLocked(key flowKey, conn *GoConn) {
 		d.tcpLocals[key.destination]++
 	}
 	d.flows[key] = conn
+	if count := len(d.flows); count > d.flowsHighWater {
+		d.flowsHighWater = count
+	}
 }
 
 func (d *goFlowDirectory) remove(key flowKey, conn *GoConn) {

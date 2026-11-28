@@ -356,6 +356,32 @@ func (e *goEngine) updateLoad(now int64) {
 	e.ackCoalescing = busy*100 >= elapsed*goEngineBusyPercent && len(e.flows) >= 2
 	e.parkedNanos = 0
 	e.loadWindowStart = now
+	e.shrinkFlowTable()
+}
+
+// shrinkFlowTable hands the directory's flow map back to the runtime once it has drained to a
+// quarter of the peak it reached. It runs on the engine goroutine (from updateLoad, so at most
+// once per load window), which is the only goroutine that mutates the map when there is one
+// queue - and with one queue every engine aliases directory.flows, so the alias is repointed
+// under the same lock the map's other readers use.
+func (e *goEngine) shrinkFlowTable() {
+	stack := e.stack
+	directory := &stack.directory
+	directory.access.RLock()
+	due := directory.flowsDueLocked()
+	directory.access.RUnlock()
+	if !due {
+		return
+	}
+	directory.access.Lock()
+	defer directory.access.Unlock()
+	rebuilt := directory.rebuildFlowsLocked()
+	if rebuilt == nil {
+		return
+	}
+	if len(stack.engines) == 1 && len(stack.engines) > 0 {
+		stack.engines[0].flows = rebuilt
+	}
 }
 
 func (e *goEngine) park() (bool, int, error) {
