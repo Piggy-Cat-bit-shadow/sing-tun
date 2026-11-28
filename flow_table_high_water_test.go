@@ -1,13 +1,13 @@
 package tun
 
 import (
+	"net/netip"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/metadata"
-	"net/netip"
 )
 
 // The bucket-array reclaim of ForwardStage.table.

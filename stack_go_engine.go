@@ -379,7 +379,7 @@ func (e *goEngine) shrinkFlowTable() {
 	if rebuilt == nil {
 		return
 	}
-	if len(stack.engines) == 1 && len(stack.engines) > 0 {
+	if len(stack.engines) == 1 {
 		stack.engines[0].flows = rebuilt
 	}
 }
