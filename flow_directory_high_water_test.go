@@ -162,3 +162,57 @@ func TestShrinkFlowTableRepointsTheEngineAlias(t *testing.T) {
 	require.NotNil(t, stack.directory.flows[sentinel],
 		"the engine still holds the pre-rebuild map; the alias was not repointed")
 }
+
+// TestUpdateLoadReclaimsTheFlowTable is the call-site assertion. The mechanism tests above would
+// all still pass if the shrinkFlowTable() call were dropped from updateLoad - an independent
+// reviewer found exactly that gap - so this drives the production entry point instead.
+func TestUpdateLoadReclaimsTheFlowTable(t *testing.T) {
+	stack := &Go{directory: goFlowDirectory{
+		flows:     make(map[flowKey]*GoConn),
+		tcpLocals: make(map[netip.AddrPort]uint32),
+	}}
+	engine := &goEngine{stack: stack}
+	engine.flows = stack.directory.flows
+	stack.engines = []*goEngine{engine}
+
+	fillFlowDirectory(&stack.directory, flowTableCapacity)
+	drainFlowsTo(&stack.directory, flowTableCapacity/flowTableRebuildRatio)
+	peak := stack.directory.flowsHighWater
+	require.Equal(t, flowTableCapacity, peak, "the high-water mark was not tracked")
+
+	// updateLoad only acts once a full load window has elapsed.
+	engine.loadWindowStart = 0
+	engine.updateLoad(int64(2 * goEngineLoadWindow))
+
+	if stack.directory.flowsHighWater == peak {
+		t.Fatalf("updateLoad left the high water at %d; it never called shrinkFlowTable", peak)
+	}
+	require.Equal(t, len(stack.directory.flows), stack.directory.flowsHighWater,
+		"the high-water mark was not reset to the surviving entry count")
+}
+
+// TestShrinkFlowTableDoesNotRepointAPrivateEngineMap pins the single-queue guard. With more than
+// one queue each engine owns a private map and the directory's map is the aggregate; replacing an
+// engine's private map with the aggregate one would drop every flow that engine owns.
+func TestShrinkFlowTableDoesNotRepointAPrivateEngineMap(t *testing.T) {
+	stack := &Go{directory: goFlowDirectory{
+		flows:     make(map[flowKey]*GoConn),
+		tcpLocals: make(map[netip.AddrPort]uint32),
+	}}
+	first := &goEngine{stack: stack}
+	first.flows = make(map[flowKey]*GoConn)
+	second := &goEngine{stack: stack}
+	second.flows = make(map[flowKey]*GoConn)
+	stack.engines = []*goEngine{first, second}
+
+	fillFlowDirectory(&stack.directory, flowTableCapacity)
+	drainFlowsTo(&stack.directory, flowTableCapacity/flowTableRebuildRatio)
+
+	first.shrinkFlowTable()
+
+	sentinel := flowDirectoryTestKey(flowTableCapacity + 1)
+	first.flows[sentinel] = &GoConn{engine: first}
+	if stack.directory.flows[sentinel] != nil {
+		t.Fatal("an engine's private map was replaced by the aggregate map; the single-queue guard did not hold")
+	}
+}
