@@ -35,6 +35,17 @@ const (
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
 
+	// A Go map never gives its bucket array back when entries are deleted, so one burst of short
+	// flows leaves a stage holding the buckets sized for the peak while it holds a fraction of
+	// those entries. flowTableRebuildFloor keeps the rebuild away from the small maps every
+	// instance has; flowTableRebuildRatio is the hysteresis (rebuild only once the table is down
+	// to a quarter of its high-water), which is what stops the rebuild from becoming a per-sweep
+	// copy under a steady load. The rebuild re-inserts the live pointers only - no entry is
+	// recreated, no deadline is recomputed, and a Go map's iteration order was never an ordering
+	// guarantee for anything here.
+	flowTableRebuildFloor = 1024
+	flowTableRebuildRatio = 4
+
 	// flowHoldCapacity bounds the packets (and therefore the judgements) a stage may park while a
 	// flow is being judged, and flowHoldPerFlow bounds what one flow may park. A slow JudgeFlow
 	// must not be able to grow the stage without bound, so packets beyond the bound are dropped
@@ -201,6 +212,10 @@ type ForwardStage struct {
 	held      int
 	lastSweep int64
 	resetSeen uint32
+	// tableHighWater is the largest len(table) seen since the last rebuild. It is what the
+	// bucket-array reclaim in shrinkTable measures against; tracking it is one integer compare
+	// per insert and is owned by the same access lock as table itself.
+	tableHighWater int
 
 	exhaustedLogAt int64
 	ports          []stagedPort
@@ -1073,6 +1088,28 @@ func (s *ForwardStage) insertEntry(key flowKey, entry *flowEntry, now int64) {
 		s.evictEntries(now)
 	}
 	s.table[key] = entry
+	if count := len(s.table); count > s.tableHighWater {
+		s.tableHighWater = count
+	}
+}
+
+// shrinkTable hands a high-water table's bucket array back to the runtime once the table has
+// drained to a quarter of the peak it reached. It runs from sweep, under the stage lock, on the
+// engine goroutine; the live entries are re-inserted as they are, so a flow keeps its deadline,
+// its forwardFlow and its NAT reservation across the rebuild.
+func (s *ForwardStage) shrinkTable() {
+	if s.tableHighWater < flowTableRebuildFloor {
+		return
+	}
+	if len(s.table)*flowTableRebuildRatio > s.tableHighWater {
+		return
+	}
+	rebuilt := make(map[flowKey]*flowEntry, len(s.table))
+	for key, entry := range s.table {
+		rebuilt[key] = entry
+	}
+	s.table = rebuilt
+	s.tableHighWater = len(s.table)
 }
 
 func (s *ForwardStage) evictEntries(now int64) {
@@ -1113,6 +1150,7 @@ func (s *ForwardStage) sweep(now int64) {
 			break
 		}
 	}
+	s.shrinkTable()
 }
 
 func isICMPProtocol(protocol uint8) bool {

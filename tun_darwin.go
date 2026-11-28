@@ -38,12 +38,22 @@ type NativeTun struct {
 	buffers             []*buf.Buffer
 	stopFd              stopfd.StopFD
 	readPoller          *rawfile.Poller
-	writeAccess         sync.Mutex
-	options             Options
-	inet4Address        [4]byte
-	inet6Address        [16]byte
-	routeSet            bool
-	sendMsgX            bool
+	// batchOnce guards the batch machinery (iovecs, iovecsOutput, msgHdrs, msgHdrsOutput).
+	// It is allocated on first use rather than in New, because the DEFAULT Darwin stack - the
+	// Go stack in stack_go_io_darwin.go - drives the tun through its own kqueue + recvmsg_x
+	// loop over rawFileDescriptor() and never calls BatchRead/BatchWrite. In that configuration
+	// the arrays were dead weight: batchSize slots at 512 KiB / MTU, i.e. 130 slots at the NE
+	// MTU of 4064, each slot costing an iovecBuffer plus its own two-element []unix.Iovec
+	// (40 + 32 bytes) and a rawfile.MsgHdrX (56 bytes), for both directions. The system stack
+	// (stack_system.go) and the mixed stack (stack_mixed.go) do call these, so the machinery
+	// cannot be removed - only deferred.
+	batchOnce    sync.Once
+	writeAccess  sync.Mutex
+	options      Options
+	inet4Address [4]byte
+	inet6Address [16]byte
+	routeSet     bool
+	sendMsgX     bool
 }
 
 type iovecBuffer struct {
@@ -130,22 +140,14 @@ func New(options Options) (Tun, error) {
 		}
 	}
 	nativeTun := &NativeTun{
-		tunFd:         tunFd,
-		tunFile:       os.NewFile(uintptr(tunFd), "utun"),
-		options:       options,
-		batchSize:     batchSize,
-		iovecs:        make([]iovecBuffer, batchSize),
-		iovecsOutput:  make([]iovecBuffer, batchSize),
-		msgHdrs:       make([]rawfile.MsgHdrX, batchSize),
-		msgHdrsOutput: make([]rawfile.MsgHdrX, batchSize),
-		stopFd:        common.Must1(stopfd.New()),
-		sendMsgX:      options.EXP_SendMsgX,
+		tunFd:     tunFd,
+		tunFile:   os.NewFile(uintptr(tunFd), "utun"),
+		options:   options,
+		batchSize: batchSize,
+		stopFd:    common.Must1(stopfd.New()),
+		sendMsgX:  options.EXP_SendMsgX,
 	}
 	nativeTun.readPoller = common.Must1(rawfile.NewPoller(nativeTun.stopFd.ReadFD, tunFd))
-	for i := range batchSize {
-		nativeTun.iovecs[i] = newIovecBuffer(int(options.MTU))
-		nativeTun.iovecsOutput[i] = newIovecBuffer(int(options.MTU))
-	}
 	if len(options.Inet4Address) > 0 {
 		nativeTun.inet4Address = options.Inet4Address[0].Addr().As4()
 	}
@@ -417,7 +419,23 @@ func (t *NativeTun) enableMaxPendingPackets() error {
 	return configure(t.tunFd, true, int(t.options.MTU))
 }
 
+// ensureBatch materialises the batch machinery on first use. See the batchOnce field for why it
+// is deferred. It is idempotent and safe to call from both the read and the write path.
+func (t *NativeTun) ensureBatch() {
+	t.batchOnce.Do(func() {
+		t.iovecs = make([]iovecBuffer, t.batchSize)
+		t.iovecsOutput = make([]iovecBuffer, t.batchSize)
+		t.msgHdrs = make([]rawfile.MsgHdrX, t.batchSize)
+		t.msgHdrsOutput = make([]rawfile.MsgHdrX, t.batchSize)
+		for i := range t.batchSize {
+			t.iovecs[i] = newIovecBuffer(int(t.options.MTU))
+			t.iovecsOutput[i] = newIovecBuffer(int(t.options.MTU))
+		}
+	})
+}
+
 func (t *NativeTun) BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffer, error) {
+	t.ensureBatch()
 	for i := 0; i < t.batchSize; i++ {
 		iovecs := t.iovecs[i].nextIovecs(frontHeadroom, rearHeadroom)
 		// Cannot clear only the length field. Older versions of the darwin kernel will check whether other data is empty.
@@ -470,6 +488,7 @@ func (t *NativeTun) BatchWrite(buffers []*buf.Buffer) error {
 }
 
 func (t *NativeTun) batchWriteChunk(buffers []*buf.Buffer) error {
+	t.ensureBatch()
 	if !t.sendMsgX {
 		for i, buffer := range buffers {
 			t.iovecsOutput[i].nextIovecsOutput(buffer)
