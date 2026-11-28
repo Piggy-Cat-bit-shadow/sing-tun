@@ -147,22 +147,41 @@ func TestShrinkTableKeepsEveryLiveEntry(t *testing.T) {
 func TestShrinkTableRespectsItsOwnHysteresis(t *testing.T) {
 	now := NewForwardDispatcher(nil, nil, logger.NOP(), UDPNatOptions{}, 0).now()
 
-	t.Run("below the floor", func(t *testing.T) {
+	// The peak sizes below are LITERALS on purpose. A test that derives its data from
+	// flowTableRebuildFloor cannot fail when flowTableRebuildFloor moves: lowering the floor to 1
+	// also lowers "floor-1" to 0, the table stays empty, and every assertion passes vacuously.
+	// An independent reviewer found exactly that gap, so these two cases pin the floor against
+	// numbers that do not move with it.
+	t.Run("a small table is never rebuilt", func(t *testing.T) {
+		const peak = 512
 		stage := newSweepTestStage(t)
-		fillStage(stage, flowTableRebuildFloor-1, now)
-		table := stage.table
+		fillStage(stage, peak, now)
+		dropStageEntries(stage, 0)
 		stage.access.Lock()
 		stage.shrinkTable()
 		stage.access.Unlock()
-		if len(stage.table) != flowTableRebuildFloor-1 {
-			t.Fatalf("table holds %d entries, want %d", len(stage.table), flowTableRebuildFloor-1)
+		if stage.tableHighWater != peak {
+			t.Fatalf("a %d-entry peak below the floor was rebuilt: high water %d, want %d",
+				peak, stage.tableHighWater, peak)
 		}
-		if stage.tableHighWater != flowTableRebuildFloor-1 {
-			t.Fatalf("a table below the floor was rebuilt: high water %d", stage.tableHighWater)
-		}
-		_ = table
 	})
 
+	// ...and the complement: at the floor (a literal too), with the same full drain, it must happen.
+	t.Run("a table at the floor is rebuilt", func(t *testing.T) {
+		const peak = 1024
+		stage := newSweepTestStage(t)
+		fillStage(stage, peak, now)
+		dropStageEntries(stage, 0)
+		stage.access.Lock()
+		stage.shrinkTable()
+		stage.access.Unlock()
+		if stage.tableHighWater != 0 {
+			t.Fatalf("a %d-entry peak at the floor was not rebuilt: high water %d, want 0",
+				peak, stage.tableHighWater)
+		}
+	})
+
+	// The peaking-then-halving case: the table is still above a quarter of its high-water.
 	t.Run("above the ratio", func(t *testing.T) {
 		stage := newSweepTestStage(t)
 		fillStage(stage, flowTableCapacity, now)
