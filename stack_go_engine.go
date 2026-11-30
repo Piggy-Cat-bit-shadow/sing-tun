@@ -29,6 +29,22 @@ const (
 	goEngineBusyPercent = 70
 )
 
+// goDyingReapFirst and goDyingReapMax schedule the reaper retry that runs while a connection is
+// stuck in teardown. Teardown can be held up by a user I/O lock, by the transmitter goroutine
+// exiting, by a splice upload, or by unread data, and the engine only runs reapDying when its loop
+// wakes. Blockers that clear on a user goroutine (a parked writer returning, a reader draining the
+// last bytes) post no message, so without a retry the last wake can be the detach itself and the
+// connection stays on dyingList until an unrelated packet arrives. The retry is scheduled on the
+// engine wheel, so the engine parks on an exact deadline and wakes only while teardown is pending.
+// It starts at 50 ms to repair the ordinary "blocked writer at RST" case promptly and backs off to
+// 1 s so a connection that is legitimately waiting (an application that never reads) costs at most
+// one wake per second instead of spinning. The delay is reset when the list drains, so an idle
+// engine with nothing dying behaves exactly as before: no wheel node, no wakeup, no CPU.
+const (
+	goDyingReapFirst = 50 * time.Millisecond
+	goDyingReapMax   = time.Second
+)
+
 const (
 	goMessageStackClose uint8 = iota
 	goMessageStackReset
@@ -144,6 +160,8 @@ type goEngine struct {
 	delayedAckTickNode   goWheelNode
 	reassemblyTickNode   goWheelNode
 	dispatchTickNode     goWheelNode
+	reapTickNode         goWheelNode
+	reapRetryDelay       time.Duration
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
 	udpNat               *UDPNat
@@ -245,6 +263,10 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 	engine.delayedAckTickNode.expire = func(now int64) { engine.drainAckList(now, false) }
 	engine.reassemblyTickNode.expire = engine.expireReassemblyTick
 	engine.dispatchTickNode.expire = func(int64) { engine.dispatchStage.Flush() }
+	engine.reapTickNode.expire = func(int64) {
+		engine.reapDying()
+		engine.scheduleDyingReap()
+	}
 	engine.refreshCoarseTime()
 	engine.wheel.currentTick = engine.coarseTime.Load() / goWheelTick
 	return engine
@@ -310,6 +332,7 @@ func (e *goEngine) run() {
 		e.flushPacketFrames()
 		e.platformIO.flush()
 		e.reapDying()
+		e.scheduleDyingReap()
 		if e.reclaimPending {
 			e.reclaimPending = false
 			e.reclaim()

@@ -1441,6 +1441,33 @@ func (e *goEngine) reapDying() {
 	e.dyingList = kept
 }
 
+// scheduleDyingReap arms the engine-wheel retry that drives teardown to completion. reapDying only
+// runs from the run loop, and the loop only runs when park returns; a blocking condition that is
+// released on a user goroutine (a parked writer returning after Close, a reader draining the last
+// bytes, the transmitter goroutine exiting) posts no message, so the reap that ran in the same
+// iteration as the detach can be the last one. Without this retry the connection then waits for an
+// unrelated packet. The node is scheduled only while dyingList is non-empty, starts at
+// goDyingReapFirst and backs off to goDyingReapMax, and the delay is reset once the list drains, so
+// an engine with nothing dying has no node and parks exactly as before.
+func (e *goEngine) scheduleDyingReap() {
+	if e.dyingList == nil {
+		e.reapRetryDelay = 0
+		return
+	}
+	if e.engineState.Load() == goEngineExited || e.stack.closed.Load() {
+		return
+	}
+	if e.reapTickNode.slot != nil {
+		return
+	}
+	if e.reapRetryDelay == 0 {
+		e.reapRetryDelay = goDyingReapFirst
+	} else {
+		e.reapRetryDelay = min(e.reapRetryDelay*2, goDyingReapMax)
+	}
+	e.wheel.schedule(&e.reapTickNode, e.coarseTime.Load()+int64(e.reapRetryDelay))
+}
+
 func (c *GoConn) reclaim() bool {
 	c.access.Lock()
 	blocked := c.spliced || c.transmitterRunning || (c.drainable && !c.userClosed && c.receiveAvailable.Load() > c.consumedTail.Load())
