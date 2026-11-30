@@ -1447,11 +1447,16 @@ func (e *goEngine) reapDying() {
 // bytes, the transmitter goroutine exiting) posts no message, so the reap that ran in the same
 // iteration as the detach can be the last one. Without this retry the connection then waits for an
 // unrelated packet. The node is scheduled only while dyingList is non-empty, starts at
-// goDyingReapFirst and backs off to goDyingReapMax, and the delay is reset once the list drains, so
-// an engine with nothing dying has no node and parks exactly as before.
+// goDyingReapFirst and backs off to goDyingReapMax, and the delay is reset and the armed node is
+// cancelled once the list drains, so an engine with nothing dying has no node and parks exactly as
+// before.
 func (e *goEngine) scheduleDyingReap() {
 	if e.dyingList == nil {
 		e.reapRetryDelay = 0
+		// The list drained before the armed retry fired. Cancel it: there is
+		// nothing left to retry, so the node must not wake the engine once more,
+		// and the next batch must start again from the prompt first delay.
+		e.wheel.cancel(&e.reapTickNode)
 		return
 	}
 	if e.engineState.Load() == goEngineExited || e.stack.closed.Load() {

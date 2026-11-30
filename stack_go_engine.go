@@ -45,6 +45,10 @@ const (
 	goDyingReapMax   = time.Second
 )
 
+// goDyingReapWake, when non-nil, is called once per dying reaper wheel wake. It
+// exists so a test can count how often a blocked teardown wakes the engine.
+var goDyingReapWake func()
+
 const (
 	goMessageStackClose uint8 = iota
 	goMessageStackReset
@@ -264,6 +268,9 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 	engine.reassemblyTickNode.expire = engine.expireReassemblyTick
 	engine.dispatchTickNode.expire = func(int64) { engine.dispatchStage.Flush() }
 	engine.reapTickNode.expire = func(int64) {
+		if goDyingReapWake != nil {
+			goDyingReapWake()
+		}
 		engine.reapDying()
 		engine.scheduleDyingReap()
 	}
