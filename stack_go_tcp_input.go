@@ -1473,6 +1473,22 @@ func (e *goEngine) scheduleDyingReap() {
 	e.wheel.schedule(&e.reapTickNode, e.coarseTime.Load()+int64(e.reapRetryDelay))
 }
 
+// disarmDyingReap removes the retry node and the backoff from the wheel.
+//
+// # Why exit() must do this explicitly
+//
+// The last run-loop iteration may have armed the retry: reapDying kept a flow whose teardown could
+// not finish, scheduleDyingReap saw the non-empty list and filed the node at the current backoff
+// (50 ms doubling to 1 s, the C2 probe observed 100 ms). The loop then exits, and no goroutine
+// advances that wheel again, so the node stays linked on a retired wheel for the lifetime of the
+// object and the backoff field keeps claiming a wake that will never fire. disarmDyingReap clears
+// both. The shutdown and post-exit reap paths that actually release the remaining resources are
+// untouched: only the SCHEDULE belongs to the engine loop that no longer runs.
+func (e *goEngine) disarmDyingReap() {
+	e.wheel.cancel(&e.reapTickNode)
+	e.reapRetryDelay = 0
+}
+
 func (c *GoConn) reclaim() bool {
 	c.access.Lock()
 	blocked := c.spliced || c.transmitterRunning || (c.drainable && !c.userClosed && c.receiveAvailable.Load() > c.consumedTail.Load())

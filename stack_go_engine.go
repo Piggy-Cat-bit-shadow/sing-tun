@@ -352,6 +352,7 @@ func (e *goEngine) run() {
 }
 
 func (e *goEngine) exit() {
+	e.disarmDyingReap()
 	e.shutdown()
 	e.releaseReadBuffers()
 	e.packetSlots.release()
