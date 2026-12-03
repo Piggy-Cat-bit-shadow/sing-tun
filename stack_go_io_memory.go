@@ -20,7 +20,7 @@ type goMemoryIO struct {
 }
 
 func (o *goMemoryIO) start() error {
-	o.tun.attached.Store(true)
+	o.tun.attach()
 	return nil
 }
 

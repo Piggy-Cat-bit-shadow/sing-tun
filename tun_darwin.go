@@ -54,6 +54,11 @@ type NativeTun struct {
 	inet6Address [16]byte
 	routeSet     bool
 	sendMsgX     bool
+	// handedOver is the device-layer configuration decision for a descriptor the platform
+	// handed over (Options.FileDescriptor). The engine's start path consults the same record
+	// through enableMaxPendingPackets, so a batch-sizing option this descriptor refused once is
+	// not requested a second time. See configureHandedOver.
+	handedOver handedOverConfig
 }
 
 type iovecBuffer struct {
@@ -109,6 +114,7 @@ func (t *NativeTun) Name() (string, error) {
 
 func New(options Options) (Tun, error) {
 	var tunFd int
+	var handedOver handedOverConfig
 	batchSize := ((512 * 1024) / int(options.MTU)) + 1
 	if options.FileDescriptor == 0 {
 		ifIndex := -1
@@ -132,20 +138,43 @@ func New(options Options) (Tun, error) {
 			unix.Close(tunFd)
 			return nil, err
 		}
+		// The descriptor is ours: the configuration either asked for batch sizing and got it,
+		// or the caller never asked for it. Nothing was refused, so the engine may re-apply the
+		// option exactly as before.
+		handedOver = handedOverConfig{
+			requested: options.EXP_MultiPendingPackets,
+			granted:   options.EXP_MultiPendingPackets,
+		}
 	} else {
 		tunFd = options.FileDescriptor
-		err := configure(tunFd, options.EXP_MultiPendingPackets, int(options.MTU))
+		// A handed-over descriptor is not necessarily a utun control socket: a PacketFlow
+		// bridge hands over an AF_UNIX/SOCK_DGRAM socketpair, which accepts the non-blocking
+		// flag but refuses SO_RCVBUF sizing and UTUN_OPT_MAX_PENDING_PACKETS. Degrade to the
+		// plain configuration once, record the decision for the engine's start path, and keep
+		// the first error if even the plain configuration fails.
+		var err error
+		handedOver, err = configureHandedOver(
+			options.EXP_MultiPendingPackets,
+			func() error {
+				return configure(tunFd, true, int(options.MTU))
+			},
+			func() error {
+				return configure(tunFd, false, int(options.MTU))
+			},
+			options.Logger,
+		)
 		if err != nil {
 			return nil, err
 		}
 	}
 	nativeTun := &NativeTun{
-		tunFd:     tunFd,
-		tunFile:   os.NewFile(uintptr(tunFd), "utun"),
-		options:   options,
-		batchSize: batchSize,
-		stopFd:    common.Must1(stopfd.New()),
-		sendMsgX:  options.EXP_SendMsgX,
+		tunFd:      tunFd,
+		tunFile:    os.NewFile(uintptr(tunFd), "utun"),
+		options:    options,
+		batchSize:  batchSize,
+		stopFd:     common.Must1(stopfd.New()),
+		sendMsgX:   options.EXP_SendMsgX,
+		handedOver: handedOver,
 	}
 	nativeTun.readPoller = common.Must1(rawfile.NewPoller(nativeTun.stopFd.ReadFD, tunFd))
 	if len(options.Inet4Address) > 0 {
@@ -416,6 +445,13 @@ func (t *NativeTun) transmitAccess() *sync.Mutex {
 }
 
 func (t *NativeTun) enableMaxPendingPackets() error {
+	// The device layer already decided, for THIS descriptor, whether the batch-sizing options
+	// are available (see handedOverConfig): re-applying them when they were refused would turn
+	// a degraded startup into a failed one, and applying them when the caller never asked would
+	// override its choice.
+	if !t.handedOver.pendingPacketsEnabled() {
+		return nil
+	}
 	return configure(t.tunFd, true, int(t.options.MTU))
 }
 
