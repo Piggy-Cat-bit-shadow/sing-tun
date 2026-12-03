@@ -25,6 +25,15 @@ type MemoryTunOptions struct {
 	MaxQueuedBytes int
 	Outbound       func(packets []*buf.Buffer)
 	Route          func(packet []byte) *OutboundQueue
+	// OnAttach runs once, when a stack first attaches to the device. A bridge uses it to start
+	// consuming its transport only when the device can accept frames: before a stack attaches,
+	// MemoryTun drops writes (there is no reader yet), so a bridge that read earlier would
+	// throw the first packets away instead of leaving them in the transport's buffer.
+	OnAttach func()
+	// OnClose runs once, at the end of Close, after the rings are drained and the outbound
+	// queue is stopped. A bridge uses it to close its transport and wait for its goroutines, so
+	// "the device is closed" and "the handed-over descriptor is released" are the same event.
+	OnClose func()
 }
 
 // DefaultMemoryTunMaxQueuedBytes is the device-wide queued-byte budget: the packet-count
@@ -69,6 +78,9 @@ type MemoryTun struct {
 	writablePending atomic.Bool
 	engineWake      goSignal
 	closeSignal     chan struct{}
+	onAttach        func()
+	onClose         func()
+	attachOnce      sync.Once
 }
 
 func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
@@ -84,6 +96,8 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		inbound:     newGoPacketRing(4 * batchSize),
 		engineWake:  make(goSignal, 1),
 		closeSignal: make(chan struct{}),
+		onAttach:    options.OnAttach,
+		onClose:     options.OnClose,
 	}
 	outboundHandler := options.Outbound
 	if outboundHandler == nil {
@@ -119,6 +133,18 @@ func (t *MemoryTun) MTU() int {
 
 func (t *MemoryTun) UpdateMTU(mtu int) {
 	t.mtu.Store(int32(mtu))
+}
+
+// attach marks the device as published to a stack and runs OnAttach the first time. The stack's
+// platform IO calls it from start; tests may call it directly. Attaching again after a detach
+// keeps the hook one-shot: the owner of the hook (a bridge) is not restartable by definition.
+func (t *MemoryTun) attach() {
+	t.attached.Store(true)
+	t.attachOnce.Do(func() {
+		if t.onAttach != nil {
+			t.onAttach()
+		}
+	})
 }
 
 func (t *MemoryTun) Read(p []byte) (int, error) {
@@ -245,6 +271,12 @@ func (t *MemoryTun) Close() error {
 	// the device total must keep saying so instead of pretending the memory was returned.
 	t.outbound.Close()
 	close(t.closeSignal)
+	// The device is fully closed here: the rings are drained, the outbound queue is stopped and
+	// the close signal is published. A hook that closes a transport and waits for its goroutines
+	// is therefore safe to run, and it is what makes descriptor ownership deterministic.
+	if t.onClose != nil {
+		t.onClose()
+	}
 	return nil
 }
 
