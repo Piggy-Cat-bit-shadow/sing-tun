@@ -299,9 +299,14 @@ func (e *goEngine) run() {
 		clear(e.transmitWritable)
 		e.transmitWritable = e.transmitWritable[:0]
 		if err != nil {
+			waitErr := E.Cause(err, "go: engine wait")
 			if !errors.Is(err, os.ErrClosed) {
-				e.stack.logger.Error(E.Cause(err, "go: engine wait"))
+				e.stack.logger.Error(waitErr)
 			}
+			// The wait is how every frame and every timer arrives, so a failed wait ends the
+			// engine and leaves a stack that is still published. Report it before returning; an
+			// orderly Close has already set stack.closed and is filtered out of the report.
+			e.stack.reportTunFailure(waitErr)
 			return
 		}
 		e.resetBurst = 0
@@ -314,7 +319,12 @@ func (e *goEngine) run() {
 					return
 				}
 				if !IsRecoverableReadError(err) {
-					e.stack.logger.Error(E.Cause(err, "go: engine read"))
+					readErr := E.Cause(err, "go: engine read")
+					e.stack.logger.Error(readErr)
+					// This is the device dying under a live stack, not a retryable read: report
+					// the reason once and let the owner decide whether to end the tunnel. The
+					// recoverable branch below keeps its retry exactly as before.
+					e.stack.reportTunFailure(readErr)
 					return
 				}
 				e.stack.logger.Debug(E.Cause(err, "go: engine read"))
