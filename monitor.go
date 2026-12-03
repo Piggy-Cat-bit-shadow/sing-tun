@@ -1,6 +1,10 @@
 package tun
 
 import (
+	"net/netip"
+	"slices"
+
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/x/list"
@@ -38,4 +42,38 @@ type DefaultInterfaceMonitorOptions struct {
 	InterfaceFinder       control.InterfaceFinder
 	OverrideAndroidVPN    bool
 	UnderNetworkExtension bool
+}
+
+// InterfaceChanged reports whether the platform's default interface's observable state differs.
+//
+// It is exported because the platform monitors are not the only place that has to make this
+// judgement: an interface message and an address message arrive as separate events, and the
+// address half (sing-tun R20) is only an update if the interface the platform reports now has
+// different addresses than the one that was published. Zeros and nils are states an interface list
+// can actually be in, so a nil is compared rather than treated as "changed".
+func InterfaceChanged(oldInterface *control.Interface, newInterface *control.Interface) bool {
+	if oldInterface == nil || newInterface == nil {
+		return oldInterface != newInterface
+	}
+	if oldInterface.Index != newInterface.Index ||
+		oldInterface.MTU != newInterface.MTU ||
+		oldInterface.Name != newInterface.Name ||
+		!slices.Equal(oldInterface.HardwareAddr, newInterface.HardwareAddr) ||
+		oldInterface.Flags != newInterface.Flags {
+		return true
+	}
+	oldNetworks := interfaceNetworks(oldInterface.Addresses)
+	newNetworks := interfaceNetworks(newInterface.Addresses)
+	return len(oldNetworks) != len(newNetworks) || !common.All(oldNetworks, func(it netip.Prefix) bool {
+		return slices.Contains(newNetworks, it)
+	})
+}
+
+func interfaceNetworks(addresses []netip.Prefix) []netip.Prefix {
+	return common.Uniq(common.Map(addresses, func(it netip.Prefix) netip.Prefix {
+		if it.Addr().Is6() {
+			return netip.PrefixFrom(it.Addr(), min(it.Bits(), 64)).Masked()
+		}
+		return it
+	}))
 }

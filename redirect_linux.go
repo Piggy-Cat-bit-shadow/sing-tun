@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -230,6 +231,7 @@ func (r *autoRedirect) Start() error {
 					return E.Cause(setupErr, "setup redirect routes")
 				}
 			}
+			r.enableForwarding()
 			return nil
 		})
 		if err != nil {
@@ -257,6 +259,7 @@ func (r *autoRedirect) Start() error {
 		_ = r.Close()
 		return E.Cause(err, "setup iptables")
 	}
+	r.enableForwarding()
 	r.registerNetworkCallback(func() {
 		updateErr := r.updateIPTablesNetwork()
 		if updateErr != nil {
@@ -674,4 +677,86 @@ func (r *autoRedirect) effectiveNFQueue() uint16 {
 
 func (r *autoRedirect) shouldSkipOutputChain() bool {
 	return len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
+}
+
+// enableForwarding turns on what an auto-redirect gateway needs from the kernel: IPv4 forwarding
+// with the reverse path filter cleared, and IPv6 forwarding with the SLAAC default routes kept.
+// sing-tun R12/R13.
+//
+// These sysctls are written once and deliberately NOT restored when the redirect closes
+// (sing-tun R3). Forwarding is a host-wide capability, not this redirect's lease: the moment it is
+// turned off every device behind the box loses its route until something turns it on again, and a
+// teardown that happens during a restart would do exactly that to a working gateway. Leaving it
+// enabled after a close is the same state the host had before the first start only if it was off
+// then; a reader that wants it off can still do that, and nothing in this package writes it back.
+//
+// rp_filter matters more than it looks. The kernel uses max(conf/all/rp_filter, conf/<if>/
+// rp_filter) as the effective value, so clearing only the TUN's own entry - what this fork did -
+// left the effective filter at 0 only on the TUN, while forwarded packets arrived on the LAN-facing
+// interface whose rp_filter still rejected them as a reverse-path failure. Every entry is cleared,
+// including "default", so an interface created later inherits 0 as well.
+func (r *autoRedirect) enableForwarding() {
+	if runtime.GOOS == "android" {
+		return
+	}
+	write := func(path string, value string, prepare func()) {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read ", path))
+			return
+		}
+		if strings.TrimSpace(string(content)) == value {
+			return
+		}
+		if prepare != nil {
+			prepare()
+		}
+		err = os.WriteFile(path, []byte(value), 0o644)
+		if err != nil {
+			r.logger.Warn(E.Cause(err, "write ", path))
+		}
+	}
+	if r.enableIPv4 {
+		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
+		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv4/conf"))
+		}
+		for _, entry := range entries {
+			write("/proc/sys/net/ipv4/conf/"+entry.Name()+"/rp_filter", "0", nil)
+		}
+	}
+	if r.enableIPv6 {
+		write("/proc/sys/net/ipv6/conf/all/forwarding", "1", r.overruleAcceptRA)
+	}
+}
+
+// Writing conf/all/forwarding=1 purges RA-learned default routes on every interface whose
+// accept_ra is not 2 (rt6_purge_dflt_routers) and copies forwarding=1 to conf/default and every
+// existing interface (addrconf_fixup_forwarding), after which ipv6_accept_ra() requires
+// accept_ra=2; raise interfaces left at the host default of 1 beforehand so SLAAC default routes
+// survive.
+func (r *autoRedirect) overruleAcceptRA() {
+	entries, err := os.ReadDir("/proc/sys/net/ipv6/conf")
+	if err != nil {
+		r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv6/conf"))
+		return
+	}
+	for _, entry := range entries {
+		if entry.Name() == "all" {
+			continue
+		}
+		path := "/proc/sys/net/ipv6/conf/" + entry.Name() + "/accept_ra"
+		content, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(content)) != "1" {
+			continue
+		}
+		err = os.WriteFile(path, []byte("2"), 0o644)
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "overrule ", path))
+		}
+	}
 }

@@ -4,14 +4,11 @@ package tun
 
 import (
 	"errors"
-	"net/netip"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
@@ -43,7 +40,6 @@ type defaultInterfaceMonitor struct {
 	overrideAndroidVPN    bool
 	underNetworkExtension bool
 	defaultInterface      atomic.Pointer[control.Interface]
-	defaultDNSServers     []netip.Addr
 	androidVPNEnabled     atomic.Bool
 	noRoute               atomic.Bool
 	networkMonitor        NetworkUpdateMonitor
@@ -168,16 +164,23 @@ func (m *defaultInterfaceMonitor) UnregisterCallback(element *list.Element[Defau
 // during a slow interface refresh cannot be overwritten by the update that
 // started before it. changed reports whether the published state differs from
 // the previous one; ok is false when the monitor has been closed.
-func (m *defaultInterfaceMonitor) publishDefaultInterface(newInterface *control.Interface, dnsServers []netip.Addr) (changed bool, ok bool) {
+//
+// A DNS-only change does NOT reach this function as a change. The interface
+// monitor reports interfaces, and a resolver list is not one; comparing it here
+// turned every resolver or search-domain update into an interface callback, and
+// on the platforms where the network monitor watches the resolver list that was
+// the whole of the wake-up. Each platform's DNS source observes its own
+// configuration instead: dnsinfo/notify_check in sing-box's Darwin source, the
+// registry watcher in its Windows source, the resolve1 PropertiesChanged signal
+// in its systemd-resolved source. See B2-04 (sing-tun R4).
+func (m *defaultInterfaceMonitor) publishDefaultInterface(newInterface *control.Interface) (changed bool, ok bool) {
 	m.access.Lock()
 	defer m.access.Unlock()
 	if m.closed {
 		return false, false
 	}
 	oldInterface := m.defaultInterface.Swap(newInterface)
-	oldDNSServers := m.defaultDNSServers
-	m.defaultDNSServers = dnsServers
-	return defaultInterfaceChanged(oldInterface, newInterface) || !slices.Equal(oldDNSServers, dnsServers), true
+	return InterfaceChanged(oldInterface, newInterface), true
 }
 
 func (m *defaultInterfaceMonitor) publishNoRoute() (changed bool, ok bool) {
@@ -226,35 +229,4 @@ func (m *defaultInterfaceMonitor) MyInterfaces() []string {
 	m.access.Lock()
 	defer m.access.Unlock()
 	return m.myInterfaces
-}
-
-func defaultInterfaceChanged(oldInterface *control.Interface, newInterface *control.Interface) bool {
-	if oldInterface == nil {
-		return true
-	}
-	if oldInterface.Index != newInterface.Index ||
-		oldInterface.MTU != newInterface.MTU ||
-		oldInterface.Name != newInterface.Name ||
-		!slices.Equal(oldInterface.HardwareAddr, newInterface.HardwareAddr) ||
-		oldInterface.Flags != newInterface.Flags {
-		return true
-	}
-	oldNetworks := interfaceNetworks(oldInterface.Addresses)
-	newNetworks := interfaceNetworks(newInterface.Addresses)
-	return len(oldNetworks) != len(newNetworks) || !common.All(oldNetworks, func(it netip.Prefix) bool {
-		return slices.Contains(newNetworks, it)
-	})
-}
-
-func interfaceNetworks(addresses []netip.Prefix) []netip.Prefix {
-	networks := make([]netip.Prefix, 0, len(addresses))
-	for _, address := range addresses {
-		if address.Addr().Is6() {
-			address = netip.PrefixFrom(address.Addr(), min(address.Bits(), 64)).Masked()
-		}
-		if !slices.Contains(networks, address) {
-			networks = append(networks, address)
-		}
-	}
-	return networks
 }

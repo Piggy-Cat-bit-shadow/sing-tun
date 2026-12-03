@@ -4,9 +4,12 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/sagernet/netlink/nl"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
@@ -146,9 +149,18 @@ func (m *networkUpdateMonitor) loopRead() {
 		if socket == nil {
 			return
 		}
-		_, err := socket.Read(buffer)
+		n, err := socket.Read(buffer)
 		if err == nil || errors.Is(err, unix.ENOBUFS) {
 			backoff = time.Second
+			// A read that carried nothing this monitor acts on is not an update. Reading the
+			// buffer is still the only way to keep the socket drained, and the kernel drops
+			// messages when it is not drained, so the read itself stays unconditional.
+			//
+			// ENOBUFS is the exception and is reported: the socket buffer overflowed, messages
+			// were lost, and the one thing that must not happen next is silence about them.
+			if err == nil && runtime.GOOS != "android" && !isNetworkUpdate(buffer[:n]) {
+				continue
+			}
 			select {
 			case m.update <- struct{}{}:
 			default:
@@ -207,6 +219,49 @@ func (m *networkUpdateMonitor) loopRead() {
 		default:
 		}
 	}
+}
+
+// isNetworkUpdate reports whether a read of the route-netlink socket contains a message the
+// network monitor has to act on. sing-tun R15.
+//
+// Only three shapes count: a default route changing, an interface/address/rule event, and a read
+// that cannot be parsed. Everything else - the ordinary per-prefix routes that a large routing
+// table rewrites constantly, with or without a gateway - is drained and dropped. Before this,
+// every netlink message woke the whole upper layer, so a table with tens of thousands of routes
+// made the monitor expensive in proportion to churn that cannot change the default interface.
+//
+// The test is Dst_len == 0 rather than the gateway/interface attribute shape. Upstream's version
+// (8e45dda6) also reports a non-default route that has an interface attribute and no gateway, which
+// keeps device-route churn waking the monitor; an address change is already an RTM_NEWADDR, which
+// this reports on its own, so that case is noise here. See B2-04's counter assertion.
+//
+// A message that cannot be parsed, and a read that does not end on a message boundary, are reported
+// as updates: the cost of one extra refresh is negligible next to hiding a change.
+//
+// Android is not filtered at the read: its monitor also subscribes to the rule groups, and a VPN
+// being enabled or disabled changes rules rather than routes.
+func isNetworkUpdate(buffer []byte) bool {
+	messages, err := syscall.ParseNetlinkMessage(buffer)
+	if err != nil {
+		return true
+	}
+	// A read that does not end on a message boundary means the kernel dropped the tail of the
+	// batch: netlink drops whole messages that do not fit the receive buffer, so the remainder of
+	// the buffer (and the rest of the batch) never arrived. What was dropped may have been a
+	// default route change.
+	var consumed int
+	for _, message := range messages {
+		consumed += (int(message.Header.Len) + 3) &^ 3
+	}
+	if consumed != len(buffer) {
+		return true
+	}
+	return slices.ContainsFunc(messages, func(message syscall.NetlinkMessage) bool {
+		if message.Header.Type != unix.RTM_NEWROUTE && message.Header.Type != unix.RTM_DELROUTE {
+			return true
+		}
+		return nl.DeserializeRtMsg(message.Data).Dst_len == 0
+	})
 }
 
 func (m *networkUpdateMonitor) loopUpdate(minDuration time.Duration) {
