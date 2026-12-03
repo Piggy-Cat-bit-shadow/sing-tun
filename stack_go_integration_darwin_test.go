@@ -107,7 +107,7 @@ func TestGoKernelDeviceBackpressure(t *testing.T) {
 					for {
 						select {
 						case <-ticker.C:
-							if platform.gateBlocked.Load() {
+							if platform.gate.isBlocked() {
 								observed <- struct{}{}
 								return
 							}

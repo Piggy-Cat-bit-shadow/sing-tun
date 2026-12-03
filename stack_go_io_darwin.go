@@ -35,12 +35,12 @@ const (
 	// syncs the rx ring, which kern_channel_notify triggers per successful input, so the gate keeps
 	// the estimated chain depth well under the limit and, when nothing moves, submits a small probe
 	// to trigger a sync rather than wait forever.
-	goDarwinGateLimit      = 512
-	goDarwinGateHighWater  = 384
-	goDarwinGateProbe      = 8
-	goDarwinGatePoll       = 100 * time.Microsecond
-	goDarwinGateSample     = time.Millisecond
-	goDarwinGateProbeAfter = 16
+	goDarwinGateLimit     = 512
+	goDarwinGateHighWater = 384
+	goDarwinGateProbe     = 8
+	// The sampling cadence and the probe budget are not in this file: they are policy, they have
+	// to be measurable on the clock without a utun device, and they live in stack_go_gate.go as
+	// GoDarwinGatePolicy (upstream's 1 ms sample and 16 ms no-progress budget by default).
 	goDarwinGateRIBSize    = 4096
 	goDarwinGateRIBSizeMax = 1 << 20
 
@@ -86,13 +86,11 @@ type goDarwinIO struct {
 	interfaceIndex     int
 	epoch              time.Time
 	gateRIB            []byte
+	gate               goGateWindow
 	gateSubmitted      int64
 	gateSampledAt      int64
-	gateSampledTime    atomic.Int64
 	gateInflightSample int64
 	gateConsumedBase   int64
-	gateBlocked        atomic.Bool
-	gateIdlePolls      int
 	gateLastConsumed   int64
 	gateProbeEnd       int64
 }
@@ -199,10 +197,10 @@ func (o *goDarwinIO) readInterfacePackets() (int64, error) {
 }
 
 func (o *goDarwinIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
-	if o.gateBlocked.Load() {
+	if o.gate.isBlocked() {
 		poll := goDarwinGatePoll
 		if o.netif {
-			poll = max(goDarwinGateSample-(time.Since(o.epoch)-time.Duration(o.gateSampledTime.Load())), 0)
+			poll = o.gate.waitDeadline(time.Since(o.epoch))
 		}
 		if timeout < 0 || timeout > poll {
 			timeout = poll
@@ -225,7 +223,7 @@ func (o *goDarwinIO) wait(timeout time.Duration, events []goSocketEvent) (bool, 
 	} else {
 		eventCount, err = unix.Kevent(o.kqueueFd, nil, o.events[:], timeoutSpec)
 	}
-	if o.gateBlocked.Load() {
+	if o.gate.isBlocked() {
 		o.gatePoll()
 	}
 	if err != nil {
@@ -480,27 +478,39 @@ func (o *goDarwinIO) gateEstimate() int64 {
 	return o.gateInflightSample + (o.gateSubmitted - o.gateSampledAt)
 }
 
-func (o *goDarwinIO) gateSample() (int64, bool, bool) {
+// gateSample reads the interface counter when the sampling cadence allows it. The bool reports
+// whether a sample was actually taken.
+func (o *goDarwinIO) gateSample() (int64, bool) {
 	if !o.netif {
-		return o.gateEstimate(), false, false
+		return o.gateEstimate(), false
 	}
-	now := int64(time.Since(o.epoch))
-	if now-o.gateSampledTime.Load() < int64(goDarwinGateSample) {
-		return o.gateEstimate(), false, false
+	now := time.Since(o.epoch)
+	if !o.gate.sampleDue(now) {
+		return o.gateEstimate(), false
 	}
-	o.gateSampledTime.Store(now)
+	o.gate.noteSample(now)
 	consumed, err := o.readInterfacePackets()
 	if err != nil {
-		return o.gateEstimate(), false, true
+		// The counter is the only drain signal. An unreadable counter is not progress, so the
+		// no-progress clock keeps running and the probe still fires: a gate that waits for a
+		// subsystem it cannot read wedges every writer behind it, and the probe is the same
+		// bounded escape hatch that a stalled chain gets.
+		o.gate.observe(now, goGateSampleUnavailable)
+		return o.gateEstimate(), true
 	}
 	progressed := consumed != o.gateLastConsumed
+	outcome := goGateSampleNoProgress
 	if progressed {
+		outcome = goGateSampleProgress
 		o.gateProbeEnd = 0
 	}
 	o.gateLastConsumed = consumed
+	if o.gate.observe(now, outcome) {
+		o.gateProbeEnd = o.gateSubmitted + goDarwinGateProbe
+	}
 	o.gateInflightSample = max(o.gateSubmitted-(consumed-o.gateConsumedBase), 0)
 	o.gateSampledAt = o.gateSubmitted
-	return o.gateInflightSample, progressed, true
+	return o.gateInflightSample, true
 }
 
 func (o *goDarwinIO) gateRoom(pending int) int {
@@ -509,7 +519,7 @@ func (o *goDarwinIO) gateRoom(pending int) int {
 	}
 	estimate := o.gateEstimate()
 	if estimate+int64(pending) > goDarwinGateHighWater {
-		estimate, _, _ = o.gateSample()
+		estimate, _ = o.gateSample()
 	}
 	room := goDarwinGateHighWater - estimate
 	room = max(room, min(o.gateProbeEnd-o.gateSubmitted, goDarwinGateLimit-1-estimate))
@@ -566,20 +576,24 @@ func (o *goDarwinIO) flushLocked() {
 }
 
 func (o *goDarwinIO) gateBlockLocked() {
-	if !o.gateBlocked.Swap(true) {
+	if o.closing.Load() {
+		return
+	}
+	// Only the transition publishes: a gate that is already blocked is the same episode, and
+	// moving its start would restart the fast-sampling window and the no-progress clock.
+	if o.gate.block(time.Since(o.epoch)) {
 		o.wake()
 	}
 }
 
 func (o *goDarwinIO) gateReleaseLocked() {
-	if !o.gateBlocked.Load() {
+	if !o.gate.isBlocked() {
 		return
 	}
 	if o.gateRoom(1) == 0 {
 		return
 	}
-	o.gateBlocked.Store(false)
-	o.gateIdlePolls = 0
+	o.gate.release()
 	o.transmitWritable.Store(true)
 	o.wake()
 }
@@ -598,7 +612,7 @@ func (o *goDarwinIO) recordWriteError(errno unix.Errno) {
 			o.gateLastConsumed = consumed
 			o.gateConsumedBase = consumed - (o.gateSubmitted - (goDarwinGateLimit + 1))
 		}
-		o.gateSampledTime.Store(int64(time.Since(o.epoch)))
+		o.gate.noteSample(time.Since(o.epoch))
 		o.gateInflightSample = goDarwinGateLimit + 1
 		o.gateSampledAt = o.gateSubmitted
 		o.gateProbeEnd = 0
@@ -610,23 +624,12 @@ func (o *goDarwinIO) recordWriteError(errno unix.Errno) {
 func (o *goDarwinIO) gatePoll() {
 	o.transmitAccess.Lock()
 	defer o.transmitAccess.Unlock()
-	if !o.gateBlocked.Load() {
+	if o.closing.Load() || !o.gate.isBlocked() {
 		return
 	}
-	_, progressed, sampled := o.gateSample()
-	if !sampled {
-		o.flushLocked()
-		return
-	}
-	if progressed {
-		o.gateIdlePolls = 0
-	} else {
-		o.gateIdlePolls++
-	}
-	if o.gateIdlePolls >= goDarwinGateProbeAfter {
-		o.gateProbeEnd = o.gateSubmitted + goDarwinGateProbe
-		o.gateIdlePolls = 0
-	}
+	// The sample itself decides on the probe (gateSample -> goGateWindow.observe), so the probe
+	// is granted on the first sample that reports the deadline, whichever path took it.
+	o.gateSample()
 	o.flushLocked()
 }
 
@@ -767,7 +770,7 @@ func (o *goDarwinIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error
 	if o.closing.Load() {
 		return nil, os.ErrClosed
 	}
-	if o.gateBlocked.Load() {
+	if o.gate.isBlocked() {
 		return &o.blocked, nil
 	}
 	_, err := unix.Kevent(o.kqueueFd, o.transmitWritableEvent[:], nil, nil)
@@ -795,6 +798,7 @@ func (o *goDarwinIO) wake() {
 
 func (o *goDarwinIO) close() error {
 	o.closing.Store(true)
+	o.gate.shutdown()
 	o.transmitAccess.Lock()
 	defer o.transmitAccess.Unlock()
 	o.pollAccess.Lock()
