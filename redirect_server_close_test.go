@@ -42,7 +42,7 @@ func (h *closeTestHandler) NewConnectionEx(ctx context.Context, conn net.Conn, s
 // externally transparent server takes the local address as the destination instead.
 func TestRedirectServerCloseIsRepeatable(t *testing.T) {
 	handler := &closeTestHandler{accepted: make(chan struct{}, 1)}
-	server := NewRedirectServer(context.Background(), handler, logger.NOP(), netip.IPv6Loopback())
+	server := NewRedirectServer(context.Background(), handler, logger.NOP(), netip.IPv6Loopback(), nil, nil)
 	server.SetExternalTransparent()
 	err := server.Start()
 	if err != nil {

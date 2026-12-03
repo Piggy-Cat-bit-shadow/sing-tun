@@ -116,6 +116,11 @@ type Options struct {
 	// No work for TCP, do not use.
 	_TXChecksumOffload bool
 
+	// autoRedirectIPTablesDNS tells the stack that the auto-redirect rules are the iptables ones,
+	// where only IPv4 UDP DNS is rewritten by the kernel: a DNS packet can arrive at the stack with
+	// its original destination and has to be rewritten there.
+	autoRedirectIPTablesDNS bool
+
 	// For library usages.
 	EXP_DisableDNSHijack      bool
 	EXP_ExternalConfiguration bool
