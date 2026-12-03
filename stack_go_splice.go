@@ -337,6 +337,12 @@ func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 		e.spliceSegments = conn.receiveChain.appendRuns(e.spliceSegments[:0], consumed, int(available-consumed))
 		e.spliceIovecs = goIovecsFromSegments(e.spliceIovecs, e.spliceSegments)
 		n, errno := splice.socket.writeVector(e.spliceIovecs)
+		// The vectors point into the receive chain's slabs, and the chain releases a slab as soon
+		// as the data above it is consumed. Keeping the references past the call would pin slabs
+		// that are free to be reused by another flow or unmapped under memory pressure, so they are
+		// dropped before the result is interpreted - on every outcome, including a short write.
+		clear(e.spliceSegments)
+		clear(e.spliceIovecs)
 		switch {
 		case errno == 0:
 			consumed = conn.consumedTail.Add(uint64(n))
@@ -410,6 +416,10 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 		e.spliceSegments = conn.transmitStore.chain.appendRuns(e.spliceSegments[:0], buffered, budget)
 		e.spliceIovecs = goIovecsFromSegments(e.spliceIovecs, e.spliceSegments)
 		n, errno := splice.socket.readVector(e.spliceIovecs)
+		// Same ownership rule as the upload: the vector borrows the transmit chain's slabs, and a
+		// would-block or short read must not leave those pointers in the engine's scratch.
+		clear(e.spliceSegments)
+		clear(e.spliceIovecs)
 		if errno != 0 || n < 0 {
 			n = 0
 		}
