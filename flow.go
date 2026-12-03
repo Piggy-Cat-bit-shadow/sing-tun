@@ -138,3 +138,22 @@ type Return interface {
 	ReturnHeadroom() int
 	ReturnPackets(packets [][]byte) [][]byte
 }
+
+// ReturnWithMask is the positional extension of Return for consumers that must know exactly which
+// packets of the batch they handed over were consumed.
+//
+// ReturnPackets reports the packets that were NOT consumed. That is only usable when the returned
+// slice still aliases the caller's packets: a port is allowed to return copies (or a fresh slice of
+// copies), and a consumer that reconstructs the unconsumed set by pointer identity then writes the
+// wrong packets - duplicated, lost, or with a prefix that does not belong to them. WireGuard's
+// decrypted-packet path is exactly such a consumer: it has to hand the surviving packets back to
+// wireguard-go with the original buffers and offset.
+//
+// ReturnPacketsMask returns one bool per input packet, in input order: true means the packet was
+// consumed by the return path (written back or dropped) and must not be delivered again. The input
+// slice may still be compacted, so a caller that needs the original order must keep its own copy of
+// the buffers, which is what it already holds.
+type ReturnWithMask interface {
+	Return
+	ReturnPacketsMask(packets [][]byte) []bool
+}

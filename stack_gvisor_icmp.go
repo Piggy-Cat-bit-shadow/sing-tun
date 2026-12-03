@@ -121,10 +121,16 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 			verdict = f.handler.JudgeFlow(uint8(header.ICMPv4ProtocolNumber), source, destination, nil)
 		}
 		switch verdict.Action {
-		case ActionReject, ActionDrop:
+		case ActionReject:
+			f.reject(id, pkt)
+			return true
+		case ActionDrop:
 			return true
 		case ActionFlow, ActionBypass:
-			if f.installFlow(key, verdict, pkt) {
+			if verdict.Port != nil {
+				if !f.installFlow(key, verdict, pkt) {
+					f.reject(id, pkt)
+				}
 				return true
 			}
 		}
@@ -183,10 +189,16 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 			verdict = f.handler.JudgeFlow(uint8(header.ICMPv6ProtocolNumber), source, destination, nil)
 		}
 		switch verdict.Action {
-		case ActionReject, ActionDrop:
+		case ActionReject:
+			f.reject(id, pkt)
+			return true
+		case ActionDrop:
 			return true
 		case ActionFlow, ActionBypass:
-			if f.installFlow(key, verdict, pkt) {
+			if verdict.Port != nil {
+				if !f.installFlow(key, verdict, pkt) {
+					f.reject(id, pkt)
+				}
 				return true
 			}
 		}
@@ -223,6 +235,15 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 	}
 }
 
+func (f *ICMPForwarder) reject(id stack.TransportEndpointID, pkt *stack.PacketBuffer) {
+	view := stack.PayloadSince(pkt.NetworkHeader())
+	defer view.Release()
+	reply, loaded := BuildICMPError(view.AsSlice(), ICMPErrorNoRoute, netip.Addr{}, 0, 0)
+	if loaded {
+		f.writeBack(reply, pkt.NetworkProtocolNumber, id.LocalAddress, id.RemoteAddress)
+	}
+}
+
 func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) bool {
 	now := time.Now()
 	f.flowAccess.Lock()
@@ -249,9 +270,6 @@ func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) 
 
 func (f *ICMPForwarder) installFlow(key icmpFlowKey, verdict FlowVerdict, pkt *stack.PacketBuffer) bool {
 	port := verdict.Port
-	if port == nil {
-		return false
-	}
 	inet4Address, inet6Address := port.PortAddresses()
 	portAddress := inet4Address
 	if key.v6 {
@@ -353,6 +371,19 @@ func (r *icmpForwarderReturn) ReturnPackets(packets [][]byte) [][]byte {
 		}
 	}
 	return unconsumed
+}
+
+// ReturnPacketsMask reports the same consumption positionally, for consumers that cannot rely on
+// aliasing the packet bytes they handed over.
+func (r *icmpForwarderReturn) ReturnPacketsMask(packets [][]byte) []bool {
+	consumed := make([]bool, len(packets))
+	if r.closed.Load() {
+		return consumed
+	}
+	for index, packet := range packets {
+		consumed[index] = r.forwarder.returnPacket(packet)
+	}
+	return consumed
 }
 
 func (f *ICMPForwarder) returnPacket(packet []byte) bool {

@@ -169,7 +169,6 @@ type goEngine struct {
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
 	udpNat               *UDPNat
-	transmitFrame        [1][]byte
 	exitSignal           chan struct{}
 	wokeHandlerThisBurst bool
 	tunPending           bool
@@ -200,8 +199,13 @@ type goEngine struct {
 	udpSockets           map[netip.AddrPort]*GoUDPConn
 	tcpListeners         map[netip.AddrPort]*GoListener
 
-	flows           map[flowKey]*GoConn
-	flowCapacity    int
+	flows        map[flowKey]*GoConn
+	flowCapacity int
+	// flowsHighWater is the largest len(flows) seen since the last rebuild. With one queue the
+	// engine aliases the directory's map, whose high-water the directory tracks; with several
+	// queues each engine owns a private map and needs its own mark, or its bucket array is never
+	// reclaimed even though the directory's is.
+	flowsHighWater  int
 	slabPool        *goSlabPool
 	descriptorPool  goDescriptorPool
 	sequenceSeed    maphash.Seed
@@ -222,11 +226,6 @@ type goEngine struct {
 	gsoSegments [goGSOMaxSegments][]byte
 	gsoSizes    [goGSOMaxSegments]int
 	gsoFrame    goFrame
-}
-
-func (e *goEngine) singleFrame(packet []byte) [][]byte {
-	e.transmitFrame[0] = packet
-	return e.transmitFrame[:]
 }
 
 func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine {
@@ -400,19 +399,37 @@ func (e *goEngine) shrinkFlowTable() {
 	directory := &stack.directory
 	directory.access.RLock()
 	due := directory.flowsDueLocked()
+	privateDue := len(stack.engines) > 1 && e.flowsDueLocked()
 	directory.access.RUnlock()
-	if !due {
+	if !due && !privateDue {
 		return
 	}
 	directory.access.Lock()
 	defer directory.access.Unlock()
-	rebuilt := directory.rebuildFlowsLocked()
-	if rebuilt == nil {
-		return
+	if due {
+		rebuilt := directory.rebuildFlowsLocked()
+		if rebuilt != nil && len(stack.engines) == 1 {
+			stack.engines[0].flows = rebuilt
+		}
 	}
-	if len(stack.engines) == 1 {
-		stack.engines[0].flows = rebuilt
+	if privateDue {
+		rebuilt := make(map[flowKey]*GoConn, len(e.flows))
+		for key, conn := range e.flows {
+			rebuilt[key] = conn
+		}
+		e.flows = rebuilt
+		e.flowsHighWater = len(rebuilt)
 	}
+}
+
+// flowsDueLocked reports whether this engine's private map drained to a quarter of its own peak.
+// The caller must hold the directory lock, which is the lock every writer of a private map takes
+// when it inserts into it (insertLocked).
+func (e *goEngine) flowsDueLocked() bool {
+	if e.flowsHighWater < flowTableRebuildFloor {
+		return false
+	}
+	return len(e.flows)*flowTableRebuildRatio <= e.flowsHighWater
 }
 
 func (e *goEngine) park() (bool, int, error) {
@@ -470,7 +487,6 @@ func (e *goEngine) releaseReadBuffers() {
 	e.flushPacketFrames()
 	clear(e.frames)
 	e.udpUserData.packet = nil
-	clear(e.transmitFrame[:])
 	clear(e.spliceSegments[:cap(e.spliceSegments)])
 	clear(e.spliceIovecs[:cap(e.spliceIovecs)])
 	clear(e.controlSegments[:cap(e.controlSegments)])
@@ -713,6 +729,7 @@ func (e *goEngine) processBurst() error {
 			e.processFrame(&e.frames[index])
 		}
 		e.flushPacketUploads()
+		clear(e.frames[:count])
 		if drained || count == 0 {
 			return nil
 		}
@@ -858,6 +875,14 @@ func (e *goEngine) demuxL4(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *fo
 			e.inputICMPError(parsed)
 			return
 		}
+		// An echo request the dispatcher could not hand to a port has nowhere to go. Answering it
+		// here would make the tunnel endpoint reply on behalf of a host it never reached; the
+		// sender would treat an unreachable destination as alive. Only a verdict that assigns the
+		// packet to the local stack (or no dispatcher at all) may be answered.
+		if parsed.verdict.Port == nil &&
+			(parsed.verdict.Action == ActionFlow || parsed.verdict.Action == ActionBypass) {
+			return
+		}
 		e.answerEcho(buffer.Bytes(), parsed)
 	}
 }
@@ -923,7 +948,8 @@ func (e *goEngine) handleLoopbackHairpin(packet []byte, meta ForwardFrameMeta, p
 		return false
 	}
 	swapLoopbackAddresses(parsed.network, parsed.ipVersion)
-	err := e.platformIO.writeData(e.singleFrame(packet), meta, nil, 0)
+	frame := [1][]byte{packet}
+	err := e.platformIO.writeData(frame[:], meta, nil, 0)
 	if err == errGoTransmitBlocked {
 		e.droppedHairpinFrames.record(e.stack.logger, "loopback frames")
 	} else if err != nil {

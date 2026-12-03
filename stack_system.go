@@ -226,9 +226,27 @@ func (s *System) Start() error {
 	return nil
 }
 
+// systemListenConfig is the accept configuration for every TCP flow the system stack proxies.
+//
+// The zero net.ListenConfig enables keepalive with Go's default 15-second idle, so every accepted
+// tunnelled connection would send ten probes (75s interval, count 9) before Go's default gives up -
+// a battery and traffic cost on an idle tunnel, and it fires for every flow the system stack holds
+// open. The system stack is a proxy, not a server: the application keeps its own liveness policy,
+// and the kernel's two-hour idle with the standard probe spacing is the intended fallback.
+func systemListenConfig() net.ListenConfig {
+	return net.ListenConfig{
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     2 * time.Hour,
+			Interval: 75 * time.Second,
+			Count:    9,
+		},
+	}
+}
+
 func (s *System) start() error {
 	_ = fixWindowsFirewall()
-	var listener net.ListenConfig
+	listener := systemListenConfig()
 	if s.bindInterface {
 		listener.Control = control.Append(listener.Control, func(network, address string, conn syscall.RawConn) error {
 			bindErr := control.BindToInterface0(s.interfaceFinder, conn, network, address, s.tunName, -1, true)
@@ -1034,8 +1052,12 @@ func (w *systemUDPPacketWriter4) FrontHeadroom() int {
 	return w.frontHeadroom + len(w.header)
 }
 
-func (w *systemUDPPacketWriter4) preparePacket(buffer *buf.Buffer, destination M.Socksaddr) {
+func (w *systemUDPPacketWriter4) preparePacket(buffer *buf.Buffer, destination M.Socksaddr) *buf.Buffer {
 	payloadLen := buffer.Len()
+	// The reply buffer may come from a downstream writer that only reserved its own headroom. The
+	// IP and UDP headers have to be prepended here, so a buffer without room for them is copied
+	// with the headroom this writer asks for instead of panicking in ExtendHeader.
+	buffer = (N.ReadWaitOptions{FrontHeadroom: w.FrontHeadroom()}).Copy(buffer)
 	copy(buffer.ExtendHeader(len(w.header)), w.header)
 	ipHdr := header.IPv4(buffer.Bytes())
 	ipHdr.SetTotalLength(uint16(buffer.Len()))
@@ -1056,20 +1078,22 @@ func (w *systemUDPPacketWriter4) preparePacket(buffer *buf.Buffer, destination M
 		udpHdr.SetChecksum(0)
 	}
 	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	return buffer
 }
 
-func (w *systemUDPPacketWriter4) prepareWritePacket(buffer *buf.Buffer, destination M.Socksaddr) {
-	w.preparePacket(buffer, destination)
+func (w *systemUDPPacketWriter4) prepareWritePacket(buffer *buf.Buffer, destination M.Socksaddr) *buf.Buffer {
+	buffer = w.preparePacket(buffer, destination)
 	if PacketOffset > 0 {
 		PacketFillHeader(buffer.ExtendHeader(PacketOffset), header.IPv4Version)
 	}
 	if remainingHeadroom := w.frontHeadroom - PacketOffset; remainingHeadroom > 0 {
 		buffer.Advance(-remainingHeadroom)
 	}
+	return buffer
 }
 
 func (w *systemUDPPacketWriter4) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	w.prepareWritePacket(buffer, destination)
+	buffer = w.prepareWritePacket(buffer, destination)
 	defer buffer.Release()
 	return common.Error(w.tun.Write(buffer.Bytes()))
 }
@@ -1095,14 +1119,15 @@ func (w *systemUDPPacketWriter4) WritePacketBatch(buffers []*buf.Buffer, destina
 	case LinuxTUN:
 		packets := make([][]byte, len(buffers))
 		for index, buffer := range buffers {
-			w.preparePacket(buffer, destinations[index])
+			buffer = w.preparePacket(buffer, destinations[index])
 			buffer.Advance(-w.frontHeadroom)
+			buffers[index] = buffer
 			packets[index] = buffer.Bytes()
 		}
 		return common.Error(tunInterface.BatchWrite(packets, w.frontHeadroom))
 	case DarwinTUN:
 		for index, buffer := range buffers {
-			w.preparePacket(buffer, destinations[index])
+			buffers[index] = w.preparePacket(buffer, destinations[index])
 		}
 		return tunInterface.BatchWrite(buffers)
 	default:
@@ -1121,8 +1146,11 @@ func (w *systemUDPPacketWriter6) FrontHeadroom() int {
 	return w.frontHeadroom + len(w.header)
 }
 
-func (w *systemUDPPacketWriter6) preparePacket(buffer *buf.Buffer, destination M.Socksaddr) {
+func (w *systemUDPPacketWriter6) preparePacket(buffer *buf.Buffer, destination M.Socksaddr) *buf.Buffer {
 	payloadLen := buffer.Len()
+	// Same ownership rule as the IPv4 writer: a buffer without the front headroom for the IP and
+	// UDP headers is copied, not extended in place.
+	buffer = (N.ReadWaitOptions{FrontHeadroom: w.FrontHeadroom()}).Copy(buffer)
 	copy(buffer.ExtendHeader(len(w.header)), w.header)
 	ipHdr := header.IPv6(buffer.Bytes())
 	udpLen := uint16(header.UDPMinimumSize + payloadLen)
@@ -1142,20 +1170,22 @@ func (w *systemUDPPacketWriter6) preparePacket(buffer *buf.Buffer, destination M
 	} else {
 		udpHdr.SetChecksum(0)
 	}
+	return buffer
 }
 
-func (w *systemUDPPacketWriter6) prepareWritePacket(buffer *buf.Buffer, destination M.Socksaddr) {
-	w.preparePacket(buffer, destination)
+func (w *systemUDPPacketWriter6) prepareWritePacket(buffer *buf.Buffer, destination M.Socksaddr) *buf.Buffer {
+	buffer = w.preparePacket(buffer, destination)
 	if PacketOffset > 0 {
 		PacketFillHeader(buffer.ExtendHeader(PacketOffset), header.IPv6Version)
 	}
 	if remainingHeadroom := w.frontHeadroom - PacketOffset; remainingHeadroom > 0 {
 		buffer.Advance(-remainingHeadroom)
 	}
+	return buffer
 }
 
 func (w *systemUDPPacketWriter6) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	w.prepareWritePacket(buffer, destination)
+	buffer = w.prepareWritePacket(buffer, destination)
 	defer buffer.Release()
 	return common.Error(w.tun.Write(buffer.Bytes()))
 }
@@ -1181,14 +1211,15 @@ func (w *systemUDPPacketWriter6) WritePacketBatch(buffers []*buf.Buffer, destina
 	case LinuxTUN:
 		packets := make([][]byte, len(buffers))
 		for index, buffer := range buffers {
-			w.preparePacket(buffer, destinations[index])
+			buffer = w.preparePacket(buffer, destinations[index])
 			buffer.Advance(-w.frontHeadroom)
+			buffers[index] = buffer
 			packets[index] = buffer.Bytes()
 		}
 		return common.Error(tunInterface.BatchWrite(packets, w.frontHeadroom))
 	case DarwinTUN:
 		for index, buffer := range buffers {
-			w.preparePacket(buffer, destinations[index])
+			buffers[index] = w.preparePacket(buffer, destinations[index])
 		}
 		return tunInterface.BatchWrite(buffers)
 	default:
