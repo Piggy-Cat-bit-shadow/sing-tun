@@ -9,20 +9,20 @@ import (
 	"github.com/sagernet/sing/common/x/list"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
-const registryNotifyFilter = windows.REG_NOTIFY_CHANGE_NAME | windows.REG_NOTIFY_CHANGE_LAST_SET
-
-var dnsRegistryPaths = []string{
-	`SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces`,
-	`SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces`,
-}
-
+// This monitor deliberately does not watch the DNS configuration any more (sing-tun R4).
+//
+// It used to open the two Tcpip\Parameters\Interfaces keys and emit a network update when a
+// resolver value changed, and the interface monitor compared the resulting resolver list to decide
+// whether to emit an interface update. Both halves are gone: a resolver list is not an interface,
+// and turning a DNS change into a network event made every DHCP renewal look like a network
+// transition. The DNS configuration is read by its owner instead - sing-box's
+// dns/transport/local/systemconfig Source watches these same keys and marks its cached snapshot
+// stale - so nothing reads a stale resolver list for want of this event.
 type networkUpdateMonitor struct {
 	routeListener     *winipcfg.RouteChangeCallback
 	interfaceListener *winipcfg.InterfaceChangeCallback
-	dnsWatcher        *registryWatcher
 
 	access    sync.Mutex
 	callbacks list.List[NetworkUpdateCallback]
@@ -49,15 +49,8 @@ func (m *networkUpdateMonitor) Start() error {
 		routeListener.Unregister()
 		return err
 	}
-	dnsWatcher, err := newRegistryWatcher(dnsRegistryPaths, m.emit, m.logger)
-	if err != nil {
-		routeListener.Unregister()
-		interfaceListener.Unregister()
-		return err
-	}
 	m.routeListener = routeListener
 	m.interfaceListener = interfaceListener
-	m.dnsWatcher = dnsWatcher
 	return nil
 }
 
@@ -70,87 +63,7 @@ func (m *networkUpdateMonitor) Close() error {
 		m.interfaceListener.Unregister()
 		m.interfaceListener = nil
 	}
-	if m.dnsWatcher != nil {
-		m.dnsWatcher.Close()
-		m.dnsWatcher = nil
-	}
 	return nil
-}
-
-type registryWatcher struct {
-	keys   []registry.Key
-	events []windows.Handle
-	done   chan struct{}
-}
-
-func newRegistryWatcher(paths []string, callback func(), logger logger.Logger) (*registryWatcher, error) {
-	closeEvent, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return nil, E.Cause(err, "create event")
-	}
-	watcher := &registryWatcher{
-		events: []windows.Handle{closeEvent},
-		done:   make(chan struct{}),
-	}
-	for _, path := range paths {
-		var key registry.Key
-		key, err = registry.OpenKey(registry.LOCAL_MACHINE, path, registry.NOTIFY)
-		if err != nil {
-			watcher.release()
-			return nil, E.Cause(err, "open registry key ", path)
-		}
-		watcher.keys = append(watcher.keys, key)
-		var event windows.Handle
-		event, err = windows.CreateEvent(nil, 0, 0, nil)
-		if err != nil {
-			watcher.release()
-			return nil, E.Cause(err, "create event")
-		}
-		watcher.events = append(watcher.events, event)
-		err = windows.RegNotifyChangeKeyValue(windows.Handle(key), true, registryNotifyFilter, event, true)
-		if err != nil {
-			watcher.release()
-			return nil, E.Cause(err, "watch registry key ", path)
-		}
-	}
-	go watcher.loop(callback, logger)
-	return watcher, nil
-}
-
-func (w *registryWatcher) loop(callback func(), logger logger.Logger) {
-	defer close(w.done)
-	for {
-		event, err := windows.WaitForMultipleObjects(w.events, false, windows.INFINITE)
-		if err != nil {
-			logger.Error("wait registry change: ", err)
-			return
-		}
-		index := int(event - windows.WAIT_OBJECT_0)
-		if index == 0 {
-			return
-		}
-		err = windows.RegNotifyChangeKeyValue(windows.Handle(w.keys[index-1]), true, registryNotifyFilter, w.events[index], true)
-		if err != nil {
-			logger.Error("watch registry key: ", err)
-			return
-		}
-		callback()
-	}
-}
-
-func (w *registryWatcher) Close() {
-	windows.SetEvent(w.events[0])
-	<-w.done
-	w.release()
-}
-
-func (w *registryWatcher) release() {
-	for _, key := range w.keys {
-		key.Close()
-	}
-	for _, event := range w.events {
-		windows.CloseHandle(event)
-	}
 }
 
 func (m *defaultInterfaceMonitor) checkUpdate() error {
@@ -161,10 +74,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 
 	lowestMetric := ^uint32(0)
 	alias := ""
-	var (
-		index int
-		luid  winipcfg.LUID
-	)
+	var index int
 
 	for _, row := range rows {
 		if row.DestinationPrefix.PrefixLength != 0 {
@@ -194,7 +104,6 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 			lowestMetric = metric
 			alias = ifrow.Alias()
 			index = int(ifrow.InterfaceIndex)
-			luid = row.InterfaceLUID
 		}
 	}
 
@@ -206,11 +115,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 	if err != nil {
 		return E.Cause(err, "find updated interface: ", alias)
 	}
-	dnsServers, err := luid.DNS()
-	if err != nil {
-		return E.Cause(err, "read DNS servers: ", alias)
-	}
-	changed, ok := m.publishDefaultInterface(newInterface, dnsServers)
+	changed, ok := m.publishDefaultInterface(newInterface)
 	if !ok || !changed {
 		return nil
 	}

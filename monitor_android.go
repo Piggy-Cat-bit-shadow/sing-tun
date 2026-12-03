@@ -55,7 +55,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 	if err != nil {
 		return E.Cause(err, "find updated interface: ", link.Attrs().Name)
 	}
-	changed, ok := m.publishDefaultInterface(newInterface, nil)
+	changed, ok := m.publishDefaultInterface(newInterface)
 	if !ok {
 		return nil
 	}

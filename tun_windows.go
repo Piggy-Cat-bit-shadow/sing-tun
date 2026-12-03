@@ -43,7 +43,6 @@ type NativeTun struct {
 	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
-	weakHostSendDisabled     map[interfaceFamily]string
 	interfaceChangeListener  *winipcfg.InterfaceChangeCallback
 	defaultInterfaceListener *list.Element[DefaultInterfaceUpdateCallback]
 }
@@ -192,7 +191,6 @@ func (t *NativeTun) Start() error {
 		return err
 	}
 	t.routeFamilies = routeFamilies(routeRanges)
-	t.weakHostSendDisabled = make(map[interfaceFamily]string)
 	interfaceChangeListener, err := winipcfg.RegisterInterfaceChangeCallback(func(_ winipcfg.MibNotificationType, _ *winipcfg.MibIPInterfaceRow) {
 		t.enforceInterfaceOptions(luid)
 	})
@@ -694,7 +692,12 @@ func (t *NativeTun) Close() error {
 		if t.defaultInterfaceListener != nil {
 			t.options.InterfaceMonitor.UnregisterCallback(t.defaultInterfaceListener)
 		}
-		t.restoreWeakHostSend()
+		// Weak host send stays disabled after this TUN closes (sing-tun T5). Re-enabling it on
+		// close is what let a restart window route outbound connections back into a TUN that was
+		// no longer there: the flag is what makes Windows ignore the interface binding, and the
+		// next weak-host-send-enabled interface (Teredo, Mobile Hotspot) undoes the routing while
+		// the teardown is in flight. The setting is a host capability, like forwarding on Linux,
+		// not this TUN's lease.
 		if t.options.AutoRoute {
 			windnsapi.FlushResolverCache()
 		}

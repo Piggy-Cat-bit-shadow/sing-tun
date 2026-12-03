@@ -133,7 +133,7 @@ func TestDefaultInterfaceMonitorCloseRefusesLatePublish(t *testing.T) {
 	if err = m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := m.publishDefaultInterface(&control.Interface{Index: 1, Name: "late"}, nil); ok {
+	if _, ok := m.publishDefaultInterface(&control.Interface{Index: 1, Name: "late"}); ok {
 		t.Fatal("publishDefaultInterface succeeded after Close")
 	}
 	if got := m.DefaultInterface(); got != nil {
