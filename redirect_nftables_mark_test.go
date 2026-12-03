@@ -13,15 +13,17 @@ import (
 )
 
 func newMarkTestRedirect() *autoRedirect {
-	return &autoRedirect{
+	redirect := &autoRedirect{
 		tableName: "sing_tun_mark_test_probe",
 		tunOptions: &Options{
-			AutoRedirectInputMark:  0x1a2,
-			AutoRedirectOutputMark: 0x1a3,
-			AutoRedirectResetMark:  0x1a4,
-			AutoRedirectTProxyMark: 0x1a5,
+			AutoRedirectInputMark:  DefaultAutoRedirectInputMark,
+			AutoRedirectOutputMark: DefaultAutoRedirectOutputMark,
+			AutoRedirectResetMark:  DefaultAutoRedirectResetMark,
+			AutoRedirectTProxyMark: DefaultAutoRedirectTProxyMark,
 		},
 	}
+	redirect.configureMarks(true)
+	return redirect
 }
 
 // markBitwise extracts the single Bitwise expression a mark operation builds, so a test can look
@@ -45,89 +47,101 @@ func markBitwise(t *testing.T, exprs []expr.Any) *expr.Bitwise {
 	return found
 }
 
-// A rule that compares a mark must only look at the bits this package owns: the kernel packet
-// mark carries other programs' bits too (policy routing, Android netd's VPN bits, a QoS chain),
-// and an unmasked comparison would both match those flows and, before this change, store a value
-// that cleared them.
-func TestNFTablesMarkMatchMasksForeignBits(t *testing.T) {
+// The input and reset marks are a verdict on the packet, not a flag added next to another
+// program's bits: the rule writes the whole mark and later rules match it exactly. A union mask
+// here let any packet whose foreign bits happened to combine into the same value be read as our
+// verdict, and let our write keep bits the previous owner had set.
+func TestNFTablesInputAndResetMarksAreWholeValues(t *testing.T) {
 	redirect := newMarkTestRedirect()
-	mask := redirect.effectiveMarkMask()
-	foreign := uint32(0x0e00)
-	if foreign&mask != 0 {
-		t.Fatalf("the test assumes 0x%x is outside the effective mask 0x%x", foreign, mask)
-	}
 	testCases := []struct {
-		name      string
-		conntrack bool
+		name string
+		mark uint32
 	}{
-		{"packet mark", false},
-		{"connmark", true},
+		{"input", DefaultAutoRedirectInputMark},
+		{"reset", DefaultAutoRedirectResetMark},
 	}
 	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			exprs := redirect.nftablesMarkMatch(testCase.conntrack, expr.CmpOpEq, 0x1a2)
+		t.Run(testCase.name+" match", func(t *testing.T) {
+			exprs := redirect.nftablesMarkMatch(false, expr.CmpOpEq, testCase.mark)
 			if len(exprs) != 3 {
 				t.Fatalf("expected a load, a mask and a compare, got %d expressions", len(exprs))
 			}
 			bitwise := markBitwise(t, exprs)
-			if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(mask)) {
-				t.Fatalf("the compare mask is 0x%x instead of the effective mask 0x%x", binaryutil.NativeEndian.Uint32(bitwise.Mask), mask)
-			}
-			if !bytes.Equal(bitwise.Xor, make([]byte, 4)) {
-				t.Fatalf("a compare must not fold a value into the mask, xor is 0x%x", binaryutil.NativeEndian.Uint32(bitwise.Xor))
+			if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(^uint32(0))) {
+				t.Fatalf("the compare mask is 0x%08x instead of the whole mark; a partial compare lets a foreign mark be read as the %s verdict",
+					binaryutil.NativeEndian.Uint32(bitwise.Mask), testCase.name)
 			}
 			compare, isCompare := exprs[2].(*expr.Cmp)
 			if !isCompare || compare.Op != expr.CmpOpEq {
-				t.Fatalf("the last expression must compare the masked mark for equality, got %T", exprs[2])
+				t.Fatalf("the last expression must compare the mark for equality, got %T", exprs[2])
 			}
-			if !bytes.Equal(compare.Data, binaryutil.NativeEndian.PutUint32(0x1a2)) {
-				t.Fatalf("the compare value is 0x%x instead of the mark", binaryutil.NativeEndian.Uint32(compare.Data))
+			if !bytes.Equal(compare.Data, binaryutil.NativeEndian.PutUint32(testCase.mark)) {
+				t.Fatalf("the compare value is 0x%08x instead of the %s mark", binaryutil.NativeEndian.Uint32(compare.Data), testCase.name)
+			}
+		})
+		t.Run(testCase.name+" set", func(t *testing.T) {
+			exprs := redirect.nftablesMarkSet(false, testCase.mark)
+			if len(exprs) != 3 {
+				t.Fatalf("expected a load, an update and a store, got %d expressions", len(exprs))
+			}
+			bitwise := markBitwise(t, exprs)
+			if !bytes.Equal(bitwise.Mask, make([]byte, 4)) {
+				t.Fatalf("the update mask is 0x%08x instead of zero; a foreign bit would survive the %s write",
+					binaryutil.NativeEndian.Uint32(bitwise.Mask), testCase.name)
+			}
+			if !bytes.Equal(bitwise.Xor, binaryutil.NativeEndian.PutUint32(testCase.mark)) {
+				t.Fatalf("the update xor is 0x%08x instead of the whole %s mark", binaryutil.NativeEndian.Uint32(bitwise.Xor), testCase.name)
 			}
 		})
 	}
 }
 
-// Writing a mark has the opposite mask: the bits outside this package's mask are copied from the
-// value they already had, and the mark is folded in with xor, so a neighbouring program's bits
-// survive the update.
-func TestNFTablesMarkSetPreservesForeignBits(t *testing.T) {
+// The output mark is written onto packets that other programs also mark - a policy routing rule
+// reads them back, a QoS chain sets its own - so the write must touch only the output mark's own
+// bits and the compare must look at exactly the same set.
+func TestNFTablesOutputMarkUsesItsOwnBitsOnly(t *testing.T) {
 	redirect := newMarkTestRedirect()
-	mask := redirect.effectiveMarkMask()
-	foreign := uint32(0x0e00)
-	if foreign&mask != 0 {
-		t.Fatalf("the test assumes 0x%x is outside the effective mask 0x%x", foreign, mask)
+	outputMask := redirect.outputMarkMask
+	if outputMask == 0 || outputMask != DefaultAutoRedirectOutputMark {
+		t.Fatalf("the output mark mask is 0x%08x, expected exactly the output mark 0x%08x", outputMask, uint32(DefaultAutoRedirectOutputMark))
 	}
-	testCases := []struct {
-		name      string
-		conntrack bool
-	}{
-		{"packet mark", false},
-		{"connmark", true},
+	exprs := redirect.nftablesMarkMatch(false, expr.CmpOpEq, DefaultAutoRedirectOutputMark)
+	bitwise := markBitwise(t, exprs)
+	if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(outputMask)) {
+		t.Fatalf("the output compare mask is 0x%08x instead of 0x%08x", binaryutil.NativeEndian.Uint32(bitwise.Mask), outputMask)
 	}
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			mark := uint32(0x1a2)
-			exprs := redirect.nftablesMarkSet(testCase.conntrack, mark)
-			if len(exprs) != 3 {
-				t.Fatalf("expected a load, an update and a store, got %d expressions", len(exprs))
-			}
-			bitwise := markBitwise(t, exprs)
-			preservedMask := ^mask
-			if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(preservedMask)) {
-				t.Fatalf("the update mask is 0x%x instead of the complement of the effective mask 0x%x", binaryutil.NativeEndian.Uint32(bitwise.Mask), preservedMask)
-			}
-			if !bytes.Equal(bitwise.Xor, binaryutil.NativeEndian.PutUint32(mark)) {
-				t.Fatalf("the update xor is 0x%x instead of the mark", binaryutil.NativeEndian.Uint32(bitwise.Xor))
-			}
-			// (value &^ mask) | mark == (value &^ mask) ^ (mark &^ mask) for a mark inside the mask.
-			if mark&^mask != 0 {
-				t.Fatalf("the test mark 0x%x must fit inside the effective mask 0x%x", mark, mask)
-			}
-			preserved := foreign & preservedMask
-			if preserved != foreign {
-				t.Fatalf("a foreign bit 0x%x would be cleared by the update", foreign)
-			}
-		})
+	exprs = redirect.nftablesMarkSet(false, DefaultAutoRedirectOutputMark)
+	bitwise = markBitwise(t, exprs)
+	if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(^outputMask)) {
+		t.Fatalf("the output update mask is 0x%08x instead of the complement of 0x%08x", binaryutil.NativeEndian.Uint32(bitwise.Mask), outputMask)
+	}
+	// A neighbouring program's low bit is outside the output mark's bits and must survive.
+	const foreign = uint32(0x1)
+	if foreign&outputMask != 0 {
+		t.Fatalf("the test assumes 0x%x is outside the output mark mask 0x%08x", foreign, outputMask)
+	}
+}
+
+// The conntrack mark is a separate field with its own owners, so it gets its own mask: the input
+// and output verdicts are mirrored there, the reset verdict is not a property of the connection.
+func TestNFTablesConnMarkUsesItsOwnMask(t *testing.T) {
+	redirect := newMarkTestRedirect()
+	expectedMask := uint32(DefaultAutoRedirectInputMark) | uint32(DefaultAutoRedirectOutputMark)
+	if redirect.ctMarkMask != expectedMask {
+		t.Fatalf("the connmark mask is 0x%08x instead of 0x%08x", redirect.ctMarkMask, expectedMask)
+	}
+	if expectedMask&uint32(DefaultAutoRedirectResetMark) != 0 {
+		t.Fatalf("the reset mark 0x%08x is part of the connmark mask 0x%08x", uint32(DefaultAutoRedirectResetMark), expectedMask)
+	}
+	for _, mark := range []uint32{DefaultAutoRedirectInputMark, DefaultAutoRedirectOutputMark} {
+		bitwise := markBitwise(t, redirect.nftablesMarkMatch(true, expr.CmpOpEq, mark))
+		if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(expectedMask)) {
+			t.Fatalf("the connmark compare mask is 0x%08x instead of 0x%08x", binaryutil.NativeEndian.Uint32(bitwise.Mask), expectedMask)
+		}
+		bitwise = markBitwise(t, redirect.nftablesMarkSet(true, mark))
+		if !bytes.Equal(bitwise.Mask, binaryutil.NativeEndian.PutUint32(^expectedMask)) {
+			t.Fatalf("the connmark update mask is 0x%08x instead of 0x%08x", binaryutil.NativeEndian.Uint32(bitwise.Mask), ^expectedMask)
+		}
 	}
 }
 

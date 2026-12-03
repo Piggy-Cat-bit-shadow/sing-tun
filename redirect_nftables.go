@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/nftables"
+	"github.com/sagernet/nftables/binaryutil"
 	"github.com/sagernet/nftables/expr"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
@@ -17,7 +18,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (r *autoRedirect) setupNFTables() error {
+func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+
 	nft, err := nftables.New()
 	if err != nil {
 		return E.Cause(err, "create nftables connection")
@@ -28,6 +32,11 @@ func (r *autoRedirect) setupNFTables() error {
 		Name:   r.tableName,
 		Family: nftables.TableFamilyINet,
 	})
+
+	err = r.nftablesCreateAddressSets(nft, table, addresses, false)
+	if err != nil {
+		return err
+	}
 
 	err = r.interfaceFinder.Update()
 	if err != nil {
@@ -126,7 +135,10 @@ func (r *autoRedirect) setupNFTables() error {
 			Type:     nftables.ChainTypeFilter,
 		})
 		if r.redirectServer != nil {
-			r.nftablesCreateRedirectPortReject(nft, table, chainInput)
+			r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_TCP, r.redirectPort())
+			if r.redirectServer.packetConn != nil {
+				r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_UDP, r.redirectServer.PacketPort())
+			}
 		}
 		if !r.preroutingReject {
 			r.nftablesCreateResetReject(nft, table, chainInput)
@@ -218,6 +230,42 @@ func (r *autoRedirect) setupNFTables() error {
 				},
 			},
 		})
+		unreachableFamily := r.nftablesUnreachableFamily()
+		if unreachableFamily != nftables.TableFamilyUnspecified {
+			exprs := []expr.Any{
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{uint8(unreachableFamily)}},
+			}
+			if len(r.tunOptions.ExcludeInterface) > 0 {
+				excludeInterface := &nftables.Set{
+					Table:        table,
+					Anonymous:    true,
+					Constant:     true,
+					KeyType:      nftables.TypeIFName,
+					KeyByteOrder: binaryutil.NativeEndian,
+				}
+				err = nft.AddSet(excludeInterface, common.Map(r.tunOptions.ExcludeInterface, func(it string) nftables.SetElement {
+					return nftables.SetElement{Key: nftablesIfname(it)}
+				}))
+				if err != nil {
+					return E.Cause(err, "add exclude interface set")
+				}
+				exprs = append(exprs,
+					&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+					&expr.Lookup{
+						SourceRegister: 1,
+						SetID:          excludeInterface.ID,
+						SetName:        excludeInterface.Name,
+						Invert:         true,
+					},
+				)
+			}
+			nft.AddRule(&nftables.Rule{
+				Table: table,
+				Chain: chainPreRoutingUDP,
+				Exprs: append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn}),
+			})
+		}
 		nft.AddRule(&nftables.Rule{
 			Table: table,
 			Chain: chainPreRoutingUDP,
@@ -264,7 +312,21 @@ func (r *autoRedirect) setupNFTables() error {
 			Table: table,
 			Chain: chainPreRoutingUDP,
 			Exprs: slices.Concat(
+				[]expr.Any{
+					&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
+				},
+				r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunFlowMark),
+				r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
+				[]expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn}},
+			),
+		})
+		nft.AddRule(&nftables.Rule{
+			Table: table,
+			Chain: chainPreRoutingUDP,
+			Exprs: slices.Concat(
 				r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunOptions.AutoRedirectInputMark),
+				r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark),
 				r.nftablesMarkSet(false, r.tunOptions.AutoRedirectOutputMark),
 				[]expr.Any{&expr.Counter{}},
 				r.nftablesMarkSet(true, r.tunOptions.AutoRedirectOutputMark),
@@ -280,6 +342,7 @@ func (r *autoRedirect) setupNFTables() error {
 	if err != nil {
 		return E.Cause(err, "flush nftables")
 	}
+	r.nftablesActive = true
 	if r.tunOptions.NetNs == "" {
 		r.startDockerFirewallMonitor()
 		err = r.configureDockerFirewall(false)
@@ -313,6 +376,11 @@ func (r *autoRedirect) updateNetworkAddresses() error {
 }
 
 func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+	if !r.nftablesActive {
+		return nil
+	}
 	err := r.interfaceFinder.Update()
 	if err != nil {
 		return E.Cause(err, "update interfaces")
@@ -347,11 +415,39 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 	return nft.Flush()
 }
 
+func (r *autoRedirect) nftablesUpdateRouteAddressSet(addresses routeAddresses) error {
+	if !r.hasAddressFilter() {
+		return nil
+	}
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+	if !r.nftablesActive {
+		return nil
+	}
+	nft, err := nftables.New()
+	if err != nil {
+		return E.Cause(err, "create nftables connection")
+	}
+	defer nft.CloseLasting()
+	table, err := nft.ListTableOfFamily(r.tableName, nftables.TableFamilyINet)
+	if err != nil {
+		return E.Cause(err, "list nftables table")
+	}
+	err = r.nftablesCreateAddressSets(nft, table, addresses, true)
+	if err != nil {
+		return err
+	}
+	return nft.Flush()
+}
+
 func (r *autoRedirect) cleanupNFTables() {
 	r.unregisterNetworkCallback()
 	r.stopDockerFirewallMonitor()
+	r.nftablesAccess.Lock()
+	r.nftablesActive = false
 	nft, err := nftables.New()
 	if err != nil {
+		r.nftablesAccess.Unlock()
 		return
 	}
 	nft.DelTable(&nftables.Table{
@@ -361,6 +457,7 @@ func (r *autoRedirect) cleanupNFTables() {
 	_ = r.configureOpenWRTFirewall4(nft, true)
 	_ = nft.Flush()
 	_ = nft.CloseLasting()
+	r.nftablesAccess.Unlock()
 	if r.tunOptions.NetNs == "" {
 		err = r.configureDockerFirewall(true)
 		if err != nil && r.logger != nil {
@@ -416,7 +513,7 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 						&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
 						&expr.Counter{},
 					},
-					r.nftablesMarkSet(true, r.tunOptions.AutoRedirectInputMark),
+					r.nftablesMarkSet(true, r.tunFlowMark),
 				),
 			})
 		}
@@ -442,7 +539,7 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 					&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
 				},
-				r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunOptions.AutoRedirectInputMark),
+				r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunFlowMark),
 				r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
 				[]expr.Any{&expr.Counter{}},
 			),
@@ -541,21 +638,15 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 		Exprs: []expr.Any{
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
-			&expr.Payload{
-				OperationType: expr.PayloadLoad,
-				DestRegister:  1,
-				Base:          expr.PayloadBaseTransportHeader,
-				Offset:        13,
-				Len:           1,
-			},
+			&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
 			&expr.Bitwise{
 				SourceRegister: 1,
 				DestRegister:   1,
-				Len:            1,
-				Mask:           []byte{0x12},
-				Xor:            []byte{0x00},
+				Len:            4,
+				Mask:           binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW | expr.CtStateBitRELATED),
+				Xor:            make([]byte, 4),
 			},
-			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte{0x02}},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: make([]byte, 4)},
 			&expr.Verdict{Kind: expr.VerdictReturn},
 		},
 	})
