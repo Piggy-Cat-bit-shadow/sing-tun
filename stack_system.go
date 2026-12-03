@@ -26,6 +26,25 @@ import (
 
 var ErrIncludeAllNetworks = E.New("`system` and `mixed` stack are not available when `includeAllNetworks` is enabled. See https://github.com/SagerNet/sing-tun/issues/25")
 
+// tcpNATIdleTimeout bounds how long an OPEN TCP session's mapping survives without traffic.
+//
+// It is deliberately NOT the UDP timeout. A TCP mapping has to outlive the silent periods a
+// healthy connection has - an SSH session between commands, a pooled database connection, a long
+// poll - and the protocol already carries its own termination: FIN/RST moves the session into the
+// closing state, where tcpClosingTimeout (10 s) reaps it. Building the TCP NATs with the UDP
+// timeout (five minutes by default) deleted the mapping of a LIVE connection, so its next packet
+// was classified as a new flow and the stream died.
+//
+// Two hours is a safety net for an abandoned HALF-OPEN entry (a peer that vanished without a FIN),
+// not a policy: nftables keeps established conntrack entries for a day, Windows for two hours.
+// Nothing legitimate is cut at two hours of complete silence, and a pathological entry cannot live
+// forever.
+const tcpNATIdleTimeout = 2 * time.Hour
+
+// newSystemTCPNat builds a TCP NAT with the TCP idle timeout. Both address families go through it so
+// the value cannot drift back to the UDP timeout at one call site and not the other.
+func newSystemTCPNat(ctx context.Context) *TCPNat { return NewNat(ctx, tcpNATIdleTimeout) }
+
 type System struct {
 	ctx                  context.Context
 	tun                  Tun
@@ -240,7 +259,7 @@ func (s *System) start() error {
 		}
 		s.tcpListener = tcpListener
 		s.tcpPort = M.SocksaddrFromNet(tcpListener.Addr()).Port
-		s.tcpNat4 = NewNat(s.ctx, s.udpTimeout)
+		s.tcpNat4 = newSystemTCPNat(s.ctx)
 		go s.acceptLoop(tcpListener, s.tcpNat4, network, address)
 	}
 	if s.inet6NextAddress.IsValid() {
@@ -258,7 +277,7 @@ func (s *System) start() error {
 		}
 		s.tcpListener6 = tcpListener
 		s.tcpPort6 = M.SocksaddrFromNet(tcpListener.Addr()).Port
-		s.tcpNat6 = NewNat(s.ctx, s.udpTimeout)
+		s.tcpNat6 = newSystemTCPNat(s.ctx)
 		go s.acceptLoop(tcpListener, s.tcpNat6, network, address)
 	}
 	udpNATOptions := s.udpNATOptions

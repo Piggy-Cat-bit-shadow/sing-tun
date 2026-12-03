@@ -806,7 +806,30 @@ func (c *UDPNatConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		buffer.Release()
 		return nil
 	}
-	return c.writer.WritePacket(buffer, destination)
+	err = c.writer.WritePacket(buffer, destination)
+	if err == nil {
+		c.refreshLifetime()
+	}
+	return err
+}
+
+// refreshLifetime moves this session's expiry forward.
+//
+// # Why the reply path refreshes too
+//
+// The lifetime used to be refreshed only on EGRESS, when an outbound datagram looked the session
+// up. A UDP flow is not one-directional: a download, a video stream, a QUIC transfer that is
+// receiving pushes almost nothing upstream for the length of the transfer, and its mapping expired
+// mid-stream even though data was flowing down. The session is what owns the NAT entry, so any
+// datagram it carries - in either direction - is evidence that it is still in use.
+func (c *UDPNatConn) refreshLifetime() {
+	if c.service.state.Load() != udpNatStateStarted {
+		return
+	}
+	if c.isClosed() {
+		return
+	}
+	c.service.cleanup.addOrUpdate(c.cleanupEntry, time.Now().Add(c.service.timeout))
 }
 
 func (c *UDPNatConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
@@ -831,7 +854,12 @@ func (w *udpNatPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destin
 		buf.ReleaseMulti(buffers)
 		return err
 	}
-	return w.writer.WritePacketBatch(buffers, destinations)
+	err = w.writer.WritePacketBatch(buffers, destinations)
+	if err == nil {
+		// Same reason as the single-datagram path: a batch of replies is traffic on this session.
+		w.conn.refreshLifetime()
+	}
+	return err
 }
 
 func (w *udpNatPacketBatchWriter) Upstream() any {

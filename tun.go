@@ -168,7 +168,16 @@ func (o *Options) Inet4DNSAddress() ([]netip.Addr, error) {
 	if HasNextAddress(o.Inet4Address[0], 1) {
 		return []netip.Addr{o.Inet4Address[0].Addr().Next()}, nil
 	}
-	if !(len(o.Inet6Address) > 0 && HasNextAddress(o.Inet6Address[0], 1)) {
+	// The error message must not index Inet6Address unless it holds one.
+	//
+	// A /31 or /32 IPv4 prefix has no successor, and an IPv4-only tunnel has no IPv6 fallback, so
+	// both halves are absent at once. Formatting the message with o.Inet6Address[0] then indexed an
+	// empty slice and took the process down during tunnel startup - a configuration mistake reported
+	// as a panic instead of an error the caller can print.
+	if len(o.Inet6Address) == 0 {
+		return nil, E.New("no IPv4 server configured and no IPv6 address to derive one from for DNS")
+	}
+	if !HasNextAddress(o.Inet6Address[0], 1) {
 		return nil, E.New("no IPv4 server configured and no usable next address in ", o.Inet6Address[0], " for DNS")
 	}
 	return nil, nil
