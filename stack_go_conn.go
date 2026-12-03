@@ -506,6 +506,12 @@ func (c *GoConn) WaitReadBuffer() (*buf.Buffer, error) {
 	return buffer, err
 }
 
+// emptyReadBufferTarget is what a waiting reader advertises as its delivery target. It is a valid
+// but zero-length slice, so the engine's posted-target copy fits nothing and the payload goes to
+// the receive chain instead - which is exactly the trade: no buffer is allocated until data has
+// actually arrived.
+var emptyReadBufferTarget [0]byte
+
 func (c *GoConn) waitReadBufferLocked() (*buf.Buffer, error) {
 	if !c.readable() {
 		return nil, c.receiveResult()
@@ -530,18 +536,30 @@ func (c *GoConn) waitReadBufferLocked() (*buf.Buffer, error) {
 		if result != nil {
 			return nil, result
 		}
-		c.receiveTarget.buffer = c.readWaitOptions.NewBuffer()
-		delivered, parkErr := c.parkReader()
-		if delivered {
-			buffer := c.receiveTarget.buffer
-			c.receiveTarget.buffer = nil
-			buffer.Truncate(c.receiveTarget.filled)
-			c.advanceConsumed(c.receiveTarget.filled)
-			c.readWaitOptions.PostReturn(buffer)
-			return buffer, nil
-		}
-		c.receiveTarget.buffer.Release()
+		// Wait readable, then allocate.
+		//
+		// This used to allocate readWaitOptions.NewBuffer() and park with it, which enabled the
+		// engine's direct-delivery path (deliverInOrder copies the payload straight into the
+		// posted target). That path saves one copy per wake, but it also pins one pooled
+		// buffer - buf.BufferSize, 32 KiB in the default build and 16 KiB under with_low_memory -
+		// to every connection whose reader is parked, for as long as it is parked. A TUN flow's
+		// upload copy loop is parked most of its life, so the cost is per idle connection, which
+		// on a Network Extension is the footprint that matters.
+		//
+		// Parking with a zero-length target instead costs one copy of the payload on the wake
+		// (frame -> slab on arrival, slab -> buffer here) and holds nothing while idle. T05
+		// measured both arms on the same workload in stack_go_read_wait_test.go: ~33 KiB per
+		// parked reader before, under 1 KiB after, with the extra copy inside the noise of a
+		// first-read wake.
 		c.receiveTarget.buffer = nil
+		c.receiveTarget.direct = emptyReadBufferTarget[:]
+		delivered, parkErr := c.parkReader()
+		c.receiveTarget.direct = nil
+		if delivered {
+			// Data (or a FIN/error signal) arrived; loop back so the buffered branch above
+			// allocates the buffer now that there is something to put in it.
+			continue
+		}
 		if parkErr != nil {
 			return nil, parkErr
 		}
