@@ -558,7 +558,7 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 			// contract.
 			return false, true
 		}
-		if packet.protocol == uint8(header.UDPProtocolNumber) {
+		if packet.protocol == uint8(header.UDPProtocolNumber) || isICMPProtocol(packet.protocol) {
 			packet.verdict = entry.verdict
 		}
 		entry.deadline = now + int64(entry.idle)
@@ -649,7 +649,7 @@ func (s *ForwardStage) installAccept(key flowKey, packet *forwardPacket, verdict
 	// verdict this flow already got through the tunnel, so they do not judge the same flow twice
 	// and get a different answer.
 	entry.verdict = verdict
-	if packet.protocol == uint8(header.UDPProtocolNumber) {
+	if packet.protocol == uint8(header.UDPProtocolNumber) || isICMPProtocol(packet.protocol) {
 		packet.verdict = verdict
 	}
 }
@@ -1201,6 +1201,18 @@ type returnBatch struct {
 // below skips it. That keeps the input unmodified on the common path, which is the contract the
 // callers had before this change and the one a shared read-only batch can rely on.
 func (r *portReturn) ReturnPackets(packets [][]byte) [][]byte {
+	return r.returnPackets(packets, nil)
+}
+
+// ReturnPacketsMask reports, for every input position, whether the packet was consumed. It runs the
+// same classifier and the same writes as ReturnPackets; only the reporting changes.
+func (r *portReturn) ReturnPacketsMask(packets [][]byte) []bool {
+	consumed := make([]bool, len(packets))
+	r.returnPackets(packets, consumed)
+	return consumed
+}
+
+func (r *portReturn) returnPackets(packets [][]byte, consumed []bool) [][]byte {
 	if r.dispatcher.closed.Load() {
 		return packets
 	}
@@ -1222,6 +1234,9 @@ func (r *portReturn) ReturnPackets(packets [][]byte) [][]byte {
 		decision, writeback := r.classifyReturn(raw, headroom, now)
 		switch decision {
 		case returnWrite:
+			if consumed != nil {
+				consumed[index] = true
+			}
 			if !mixed {
 				if !haveWriteback {
 					firstWriteback = writeback
@@ -1248,6 +1263,9 @@ func (r *portReturn) ReturnPackets(packets [][]byte) [][]byte {
 			}
 			batches[index].packets = append(batches[index].packets, raw)
 		case returnDrop:
+			if consumed != nil {
+				consumed[index] = true
+			}
 		default:
 			unconsumed = append(unconsumed, raw)
 		}

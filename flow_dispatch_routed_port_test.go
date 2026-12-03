@@ -3,6 +3,7 @@ package tun
 import (
 	"encoding/binary"
 	"net/netip"
+	"sync"
 	"testing"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -14,20 +15,44 @@ import (
 type routedPortStub struct {
 	attached Return
 	packets  [][]byte
+	mtu      uint32
+	access   sync.Mutex
 }
 
 func (p *routedPortStub) PortAddresses() (netip.Addr, netip.Addr) {
 	return netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")
 }
-func (p *routedPortStub) PortMTU() uint32 { return 1500 }
+func (p *routedPortStub) PortMTU() uint32 {
+	if p.mtu == 0 {
+		return 1500
+	}
+	return p.mtu
+}
 func (p *routedPortStub) AttachReturn(returnPath Return) error {
 	p.attached = returnPath
 	return nil
 }
 func (p *routedPortStub) DetachReturn(Return) error { return nil }
 func (p *routedPortStub) WritePackets(packets [][]byte) error {
+	p.access.Lock()
 	p.packets = append(p.packets, packets...)
+	p.access.Unlock()
 	return nil
+}
+
+func (p *routedPortStub) firstPacket() []byte {
+	p.access.Lock()
+	defer p.access.Unlock()
+	if len(p.packets) == 0 {
+		return nil
+	}
+	return p.packets[0]
+}
+
+func (p *routedPortStub) packetCount() int {
+	p.access.Lock()
+	defer p.access.Unlock()
+	return len(p.packets)
 }
 func (p *routedPortStub) RoutedPort() {}
 

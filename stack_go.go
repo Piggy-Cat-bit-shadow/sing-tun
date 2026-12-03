@@ -404,6 +404,9 @@ func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) {
 func (d *goFlowDirectory) insertLocked(key flowKey, conn *GoConn) {
 	if len(conn.engine.stack.engines) > 1 {
 		conn.engine.flows[key] = conn
+		if count := len(conn.engine.flows); count > conn.engine.flowsHighWater {
+			conn.engine.flowsHighWater = count
+		}
 	}
 	_, exists := d.flows[key]
 	if !exists {

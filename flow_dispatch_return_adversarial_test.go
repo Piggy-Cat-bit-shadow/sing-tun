@@ -2,12 +2,15 @@ package tun
 
 import (
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Adversarial cases for the return path's in-place compaction.
@@ -368,4 +371,46 @@ func TestReturnPacketsCompactsAroundADroppedPacket(t *testing.T) {
 		string(flat[1][header.IPv4MinimumSize+header.UDPMinimumSize:]) != "b" {
 		t.Fatal("compaction around a gap must keep the matched packets in order")
 	}
+}
+
+// TestReturnPacketsMaskMatchesConsumptionPositionally pins the mask contract that WireGuard uses:
+// one bool per input position, independent of the in-place compaction, and true exactly for the
+// packets the writeback received.
+func TestReturnPacketsMaskMatchesConsumptionPositionally(t *testing.T) {
+	writeback := &batchRecorder{}
+	harness := newReturnHarness(t, writeback)
+
+	knownFirst := harness.packet(40000, "known-first")
+	unknownFirst := buildReturnPacket(
+		netip.MustParseAddrPort("93.184.216.34:443"),
+		netip.MustParseAddrPort("10.0.0.1:49999"),
+		[]byte("unknown-first"),
+	)
+	unknownSecond := buildReturnPacket(
+		netip.MustParseAddrPort("93.184.216.34:443"),
+		netip.MustParseAddrPort("10.0.0.1:49998"),
+		[]byte("unknown-second"),
+	)
+	knownSecond := harness.packet(40000, "known-second")
+	packets := [][]byte{unknownFirst, knownFirst, unknownSecond, knownSecond}
+
+	mask := harness.returnPath.ReturnPacketsMask(packets)
+	require.Equal(t, []bool{false, true, false, true}, mask,
+		"the mask must follow input order, not the compacted order")
+	require.Len(t, writeback.flat(), 2, "both consumed packets must be written back")
+	require.Equal(t, knownFirst, writeback.flat()[0])
+	require.Equal(t, knownSecond, writeback.flat()[1])
+	if harness.returnPath.ReturnPackets([][]byte{unknownFirst}) == nil {
+		t.Fatal("a packet the classifier did not consume must still be reported as unconsumed")
+	}
+}
+
+// TestReturnPacketsMaskReportsEverythingWhenClosed keeps the close contract: a closed dispatcher
+// consumes nothing, so every position is false.
+func TestReturnPacketsMaskReportsEverythingWhenClosed(t *testing.T) {
+	harness := newReturnHarness(t, &batchRecorder{})
+	harness.dispatcher.closed.Store(true)
+	packets := [][]byte{harness.packet(40000, "a"), harness.packet(40000, "b")}
+	mask := harness.returnPath.ReturnPacketsMask(packets)
+	require.Equal(t, []bool{false, false}, mask)
 }
