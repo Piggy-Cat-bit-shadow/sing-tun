@@ -315,20 +315,27 @@ func (e *goEngine) run() {
 		if tunReadable || e.tunPending {
 			err = e.processBurst()
 			if err != nil {
-				if e.stack.closed.Load() || E.IsClosedOrCanceled(err) {
+				if e.stack.closed.Load() {
 					return
 				}
-				if !IsRecoverableReadError(err) {
+				// A retryable read error is decided BEFORE the closed/canceled gate: the platform
+				// layer can surface EAGAIN (and ENOMEM/ENOBUFS) through the same closed-connection
+				// shape, and treating that as the end of the engine turns a transient queue-full
+				// into a dead tunnel (HK-R6-02). A genuinely closed device still returns below,
+				// because IsRecoverableReadError is false for it.
+				if IsRecoverableReadError(err) {
+					e.stack.logger.Debug(E.Cause(err, "go: engine read"))
+					readRetry.Wait()
+				} else if E.IsClosedOrCanceled(err) {
+					return
+				} else {
 					readErr := E.Cause(err, "go: engine read")
 					e.stack.logger.Error(readErr)
 					// This is the device dying under a live stack, not a retryable read: report
-					// the reason once and let the owner decide whether to end the tunnel. The
-					// recoverable branch below keeps its retry exactly as before.
+					// the reason once and let the owner decide whether to end the tunnel.
 					e.stack.reportTunFailure(readErr)
 					return
 				}
-				e.stack.logger.Debug(E.Cause(err, "go: engine read"))
-				readRetry.Wait()
 			} else {
 				readRetry.Reset()
 			}
