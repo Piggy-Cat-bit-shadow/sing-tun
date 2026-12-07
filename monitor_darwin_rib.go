@@ -7,24 +7,24 @@ import "encoding/binary"
 // platform independent: what it reads is a wire format, not a system call, so the classification
 // can be tested on every platform the module builds on instead of only on a Mac.
 const (
-	darwinRTMVersion  = 0x5
-	darwinRTMAdd      = 0x1
-	darwinRTMDelete   = 0x2
-	darwinRTMChange   = 0x3
-	darwinRTMGet      = 0x4
-	darwinRTMLosing   = 0x5
-	darwinRTMRedirect = 0x6
-	darwinRTMMiss     = 0x7
-	darwinRTMLock     = 0x8
-	darwinRTMResolve  = 0xb
-	darwinRTMNewAddr  = 0xc
-	darwinRTMDelAddr  = 0xd
-	darwinRTMIfInfo   = 0xe
-	darwinRTMNewMAddr = 0xf
-	darwinRTMDelMAddr = 0x10
-	darwinRTMIfInfo2  = 0x12
+	darwinRTMVersion   = 0x5
+	darwinRTMAdd       = 0x1
+	darwinRTMDelete    = 0x2
+	darwinRTMChange    = 0x3
+	darwinRTMGet       = 0x4
+	darwinRTMLosing    = 0x5
+	darwinRTMRedirect  = 0x6
+	darwinRTMMiss      = 0x7
+	darwinRTMLock      = 0x8
+	darwinRTMResolve   = 0xb
+	darwinRTMNewAddr   = 0xc
+	darwinRTMDelAddr   = 0xd
+	darwinRTMIfInfo    = 0xe
+	darwinRTMNewMAddr  = 0xf
+	darwinRTMDelMAddr  = 0x10
+	darwinRTMIfInfo2   = 0x12
 	darwinRTMNewMAddr2 = 0x13
-	darwinRTMGet2     = 0x14
+	darwinRTMGet2      = 0x14
 )
 
 // darwinNetworkUpdate reports whether a read of the Darwin route socket contains a message the

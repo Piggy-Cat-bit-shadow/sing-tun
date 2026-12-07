@@ -604,5 +604,3 @@ func TestSpliceScratchDoesNotPointIntoReleasedSlab(t *testing.T) {
 		}
 	}
 }
-
-

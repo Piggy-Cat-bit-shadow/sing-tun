@@ -45,6 +45,7 @@ type autoRedirect struct {
 	bypassRouteTableIndex        int
 	bypassRouteAccess            sync.Mutex
 	bypassRouteActive            bool
+	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
@@ -70,6 +71,7 @@ type autoRedirect struct {
 	androidVPNServiceRules       []*netlink.Rule
 	androidVPNServiceRulesActive bool
 	androidIngressDiscardValues  map[netip.Addr][8]byte
+	androidUIDOwnerInterfaces    map[uint32]uint32
 	dockerFirewallMonitor        *nftables.Monitor
 	dockerFirewallDone           chan struct{}
 	outputMarkMask               uint32

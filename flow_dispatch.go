@@ -50,8 +50,14 @@ const (
 	// flow is being judged, and flowHoldPerFlow bounds what one flow may park. A slow JudgeFlow
 	// must not be able to grow the stage without bound, so packets beyond the bound are dropped
 	// by the stage that could not hold them, not queued somewhere else.
+	//
+	// flowHoldPerFlow is 128 (upstream's value after "Apply UDP NAT backpressure to go stack"):
+	// 16 packets is less than one 64 KiB datagram burst at a 1500 byte MTU, so a UDP flow that
+	// keeps arriving while its judgement is pending hits the per-flow share and drops long before
+	// the stage-wide bound is in play. The stage-wide 512 still caps what all flows together
+	// park, so the deeper per-flow share cannot grow the stage.
 	flowHoldCapacity = 512
-	flowHoldPerFlow  = 16
+	flowHoldPerFlow  = 128
 )
 
 type ForwardWriteback interface {
