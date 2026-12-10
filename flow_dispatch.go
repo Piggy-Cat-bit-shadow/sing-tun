@@ -564,9 +564,7 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 			// contract.
 			return false, true
 		}
-		if packet.protocol == uint8(header.UDPProtocolNumber) || isICMPProtocol(packet.protocol) {
-			packet.verdict = entry.verdict
-		}
+		packet.verdict = entry.verdict
 		entry.deadline = now + int64(entry.idle)
 		return false, false
 	case ActionReject:
@@ -655,9 +653,7 @@ func (s *ForwardStage) installAccept(key flowKey, packet *forwardPacket, verdict
 	// verdict this flow already got through the tunnel, so they do not judge the same flow twice
 	// and get a different answer.
 	entry.verdict = verdict
-	if packet.protocol == uint8(header.UDPProtocolNumber) || isICMPProtocol(packet.protocol) {
-		packet.verdict = verdict
-	}
+	packet.verdict = verdict
 }
 
 // acceptedVerdict returns the verdict already recorded for an accepted flow, if this dispatcher has

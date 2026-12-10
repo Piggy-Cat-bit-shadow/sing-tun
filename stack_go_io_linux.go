@@ -2,6 +2,7 @@ package tun
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -67,7 +68,11 @@ func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
 			offloadErr = setTCPOffload(nativeTun.rawFileDescriptor())
 		}
 		if offloadErr != nil {
-			stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			if errors.Is(offloadErr, unix.EPERM) && nativeTun.options.FileDescriptor != 0 {
+				device.offloadProbePending.Store(true)
+			} else {
+				stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			}
 		} else {
 			device.offloadProbePending.Store(true)
 		}

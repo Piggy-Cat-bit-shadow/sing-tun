@@ -38,8 +38,19 @@ type goSegment struct {
 	gsoSize    uint16
 }
 
+func (c *GoConn) inspectWrite(data []byte) error {
+	if len(data) == 0 || c.inspection.inspect(data, true) {
+		return nil
+	}
+	c.fail(errGoInspectRejected)
+	return errGoInspectRejected
+}
+
 func (c *GoConn) Write(p []byte) (int, error) {
 	err := c.awaitHandshake(context.Background(), c.writeDeadline.Wait())
+	if err == nil {
+		err = c.inspectWrite(p)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -58,6 +69,9 @@ func (c *GoConn) Write(p []byte) (int, error) {
 
 func (c *GoConn) WriteBuffer(buffer *buf.Buffer) error {
 	err := c.awaitHandshake(context.Background(), c.writeDeadline.Wait())
+	if err == nil {
+		err = c.inspectWrite(buffer.Bytes())
+	}
 	if err != nil {
 		buffer.Release()
 		return err
