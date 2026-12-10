@@ -77,9 +77,19 @@ func New(options Options) (Tun, error) {
 			return nativeTun, nil
 		})
 	}
-	vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
-	if err != nil {
-		return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+	// The VNET_HDR check is only meaningful when the caller asked for GSO: upstream makes it fatal
+	// here because the alternative was a panic, but an inherited descriptor that is not a TUN at
+	// all (libbox's handover fixtures use a socketpair) must still open, and the fork's contract has
+	// always been "no GSO requested, no offload probing". Only ask when offload was requested.
+	var (
+		vnetHdrEnabled bool
+		err            error
+	)
+	if options.GSO {
+		vnetHdrEnabled, err = checkVNETHDREnabled(options.FileDescriptor)
+		if err != nil {
+			return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+		}
 	}
 	err = unix.SetNonblock(options.FileDescriptor, true)
 	if err != nil {
