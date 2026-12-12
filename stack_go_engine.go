@@ -56,6 +56,12 @@ var goDyingReapWake func()
 // goroutine reads it while a test sets it.
 var goReadBufferReleaseHook atomic.Pointer[func()]
 
+var goReadWindowSettleHook atomic.Pointer[func(int)]
+
+// goReadWindowSettleHook, when set, is called once per settled read window with the number of frames that window
+// carried. A test uses it to confirm the settlement it asserts on actually happened, with the demand it expected,
+// instead of inferring both from a size that changed at some unknown moment.
+
 const (
 	goMessageStackClose uint8 = iota
 	goMessageStackReset
@@ -681,6 +687,10 @@ func (e *goEngine) settleReadWindowIfDue() {
 	e.refreshCoarseTime()
 	e.readWindowSettlePending = false
 	frames := e.readWindowFrames
+	demand := frames
+	if hook := goReadWindowSettleHook.Load(); hook != nil {
+		(*hook)(frames)
+	}
 	e.readWindowFrames = e.readWindowNextFrames
 	e.readWindowStart = e.readWindowNextStart
 	// The next window's start is consumed, not remembered: leaving it set let a LATER timer-only settlement reuse a
@@ -709,7 +719,9 @@ func (e *goEngine) settleReadWindowIfDue() {
 		// already warm is not thrown away to build a bigger one.
 		e.readBatchLimit = target
 	}
-	if frames > 0 {
+	// The timer follows the TRAFFIC, not the (possibly pressure-zeroed) demand: a window that carried frames means
+	// the device is still in use and the next window has to be measured too, whatever the last release did.
+	if demand > 0 {
 		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
 	}
 }
