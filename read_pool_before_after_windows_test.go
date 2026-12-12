@@ -43,7 +43,7 @@ func TestTheReadPoolHeldAfterABurstThenATrickle(t *testing.T) {
 	if !ok {
 		t.Fatal("the fixture did not open a native device")
 	}
-	native.readFilter = func(frame []byte) bool { return !isBackground(frame) }
+	native.readFilter = isBackground
 	native.readInjection = make(chan []byte, 1024)
 
 	materializedBefore := goReadSlotMaterialized.Load()
