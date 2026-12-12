@@ -43,7 +43,10 @@ type kernelStackConfig struct {
 	// before it is forwarded to the kernel device. It is how a test observes what the stack itself
 	// put on the wire.
 	memoryOutboundFrame func([]byte)
-	noHandler           bool
+	noHandler bool
+	// memoryPressure is what the stack reports as the system's pressure. Tests that check a pressure-driven release
+	// set it; otherwise the stack sees none.
+	memoryPressure func() MemoryPressure
 	prepare              func(*testing.T, *Options)
 	configure            func(*testing.T, Options)
 	ctx                  context.Context
@@ -147,7 +150,7 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		Context: config.ctx, Tun: stackTun, TunOptions: fixture.options,
 		Handler: handler, Logger: logger.NOP(), UDPTimeout: time.Minute, ICMPTimeout: time.Minute,
 		UDPMapping: config.udpMapping, UDPFiltering: config.udpFiltering,
-		TCPCongestionControl: config.congestion,
+		TCPCongestionControl: config.congestion, MemoryPressure: config.memoryPressure,
 	}
 	var stack Stack
 	if config.stackFactory != nil {

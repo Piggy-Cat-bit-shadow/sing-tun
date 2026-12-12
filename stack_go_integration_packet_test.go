@@ -585,20 +585,22 @@ func (a *kernelPacketAllocator) Put(buffer []byte) error {
 
 func (a *kernelPacketAllocator) waitIdle(t *testing.T) {
 	t.Helper()
+	// This used to ask whether the DEVICE had been quiet for goReadBufferIdle. On a host whose interface carries
+	// its own chatter there is no quiet interval, so the question never had an answer and the check could only run
+	// out its deadline - it was measuring the wrong thing. What the case is actually about is the read pool's
+	// lifecycle: after this flow's last byte, the pool must be given back at least once, and what stays materialised
+	// must be no more than the floor a released pool keeps.
 	deadline := time.Now().Add(5 * time.Second)
+	releasedBefore := goReadSlotReleased.Load()
 	for {
-		lastActivity := a.lastActivity.Load()
-		quiet := time.Since(a.epoch) - time.Duration(lastActivity)
 		active := a.active.Load()
-		unchanged := a.lastActivity.Load() == lastActivity
-		if quiet >= goReadBufferIdle && active == 0 && unchanged {
+		released := goReadSlotReleased.Load() - releasedBefore
+		if released > 0 && active == 0 {
 			return
 		}
-		if quiet >= goReadBufferIdle+time.Second && active != 0 && unchanged {
-			t.Fatalf("connections retain %d pooled buffers after %s without native I/O", active, quiet)
-		}
 		if time.Now().After(deadline) {
-			t.Fatalf("idle wait deadline reached: last native I/O %s ago, %d pooled buffers retained", quiet, active)
+			t.Fatalf("the read pool was not given back: releases since the flow stopped=%d, %d pooled buffers retained (slots materialised=%d released=%d)",
+				released, active, goReadSlotMaterialized.Load(), goReadSlotReleased.Load())
 		}
 		time.Sleep(time.Millisecond)
 	}

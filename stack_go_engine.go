@@ -662,6 +662,12 @@ func (e *goEngine) expireReadRelease(now int64) {
 	frames := e.readWindowFrames
 	e.readWindowFrames = 0
 	e.readWindowStart = now
+	if e.slabPool.pressureLevel() != MemoryPressureNone {
+		// Pressure is a reason to give the slots back regardless of what the window asked for. The old code only
+		// asked this question on the blocking wait, so a device that stayed readable kept the pool through a
+		// memory warning entirely.
+		frames = 0
+	}
 	// The slots are freed either way: the next read re-creates exactly the number this window's demand asks for,
 	// and a device that has carried nothing keeps only the floor.
 	e.releaseReadBuffers()

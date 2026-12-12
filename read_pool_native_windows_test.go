@@ -145,3 +145,73 @@ func TestTheReadPoolGrowsBackForABurst(t *testing.T) {
 		t.Fatalf("the pool did not grow back for a burst (limit stayed %d)", engine.readBatchLimit)
 	}
 }
+
+// TestTheReadPoolTracksIntermittentTraffic is the alternating case: a burst, then quiet, then a burst again. The pool
+// must follow each window rather than settle at the largest one it ever saw.
+func TestTheReadPoolTracksIntermittentTraffic(t *testing.T) {
+	fixture, native := newPoolFixture(t)
+	engine := engineOf(fixture)
+	native.readInjection = make(chan []byte, 1024)
+
+	sizes := make([]int, 0, 4)
+	for round := range 2 {
+		burstEnd := time.Now().Add(2 * goReadBufferIdle)
+		for time.Now().Before(burstEnd) {
+			for range 16 {
+				native.injectFrame(backgroundFrame(96))
+			}
+			time.Sleep(time.Millisecond)
+		}
+		waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit > goReadBatchFloor })
+		sizes = append(sizes, engine.readBatchLimit)
+
+		quietEnd := time.Now().Add(3 * goReadBufferIdle)
+		time.Sleep(time.Until(quietEnd))
+		waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit == goReadBatchFloor })
+		sizes = append(sizes, engine.readBatchLimit)
+		t.Logf("round %d: burst=%d quiet=%d", round, sizes[len(sizes)-2], sizes[len(sizes)-1])
+	}
+	if sizes[0] <= goReadBatchFloor || sizes[1] != goReadBatchFloor {
+		t.Fatalf("the pool did not follow the first burst/quiet pair: %v", sizes)
+	}
+	if sizes[2] <= goReadBatchFloor || sizes[3] != goReadBatchFloor {
+		t.Fatalf("the pool did not follow the second burst/quiet pair: %v", sizes)
+	}
+}
+
+// TestTheReadPoolIsReleasedUnderMemoryPressureEvenWhileTrafficContinues covers the pressure path: a stack under a
+// memory warning must give the slots back at the next window, whatever the traffic asked for. The old code asked
+// about pressure only on the blocking wait, which a readable device never reaches.
+func TestTheReadPoolIsReleasedUnderMemoryPressureEvenWhileTrafficContinues(t *testing.T) {
+	pressure := MemoryPressureNone
+	config := kernelStackConfig{mtu: 1500, memoryPressure: func() MemoryPressure { return pressure }}
+	fixture := newKernelStackFixture(t, config)
+	native, ok := fixture.device.(*NativeTun)
+	if !ok {
+		t.Fatal("the fixture did not open a native device")
+	}
+	native.readFilter = func(frame []byte) bool { return !isBackground(frame) }
+	engine := engineOf(fixture)
+	native.readInjection = make(chan []byte, 1024)
+
+	// Grow the pool under a burst.
+	burstEnd := time.Now().Add(2 * goReadBufferIdle)
+	for time.Now().Before(burstEnd) {
+		for range 16 {
+			native.injectFrame(backgroundFrame(96))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit > goReadBatchFloor }) {
+		t.Fatalf("the burst did not grow the pool (limit=%d)", engine.readBatchLimit)
+	}
+	grown := engine.readBatchLimit
+
+	// Now pressure, with the traffic still flowing at the same rate.
+	pressure = MemoryPressureWarning
+	released := waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit == goReadBatchFloor })
+	t.Logf("pressure: limit %d -> %d", grown, engine.readBatchLimit)
+	if !released {
+		t.Fatalf("the pool stayed at %d under memory pressure", engine.readBatchLimit)
+	}
+}
