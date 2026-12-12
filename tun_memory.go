@@ -1,11 +1,13 @@
 package tun
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
 
+	gtcpipheader "github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -78,7 +80,56 @@ func (c MemoryTunCapabilities) normalized() MemoryTunCapabilities {
 	if c.DeviceHeader < 0 || c.DeviceHeader > memoryTunMaxDeviceHeader {
 		c.DeviceHeader = 0
 	}
+	// An offload claim is only meaningful when the frame can carry the facts that describe it: with no
+	// room for a header, the device would be told "this frame is offloaded" and given no way to know
+	// how. The claim is dropped rather than reported and left unexpressible.
+	if c.DeviceHeader < memoryTunVirtioHeaderLen {
+		c.ChecksumOffload = false
+		c.SegmentOffload = false
+	}
 	return c
+}
+
+// memoryTunVirtioHeaderLen is the virtio-net header this device header follows when it is long
+// enough: flags, gso type, header length, gso size, checksum start and checksum offset, little
+// endian. It exists so a device that declares a header receives the segmentation and checksum facts
+// on the frame itself, which is the only way a bytes-only callback can learn them.
+const memoryTunVirtioHeaderLen = 10
+
+const (
+	memoryTunVirtioFlagNeedsCsum = 0x01
+	memoryTunVirtioGsoUDP        = 5
+)
+
+// encodeDeviceHeader writes the device header for one frame and leaves the frame's window where it
+// was, so the caller's bytes are unchanged and the header only becomes visible at the hand-off.
+func (t *MemoryTun) encodeDeviceHeader(packet *buf.Buffer, meta ForwardFrameMeta) {
+	width := t.capabilities.DeviceHeader
+	if width == 0 {
+		return
+	}
+	payload := packet.Bytes()
+	region := packet.ExtendHeader(width)
+	clear(region)
+	if width >= memoryTunVirtioHeaderLen {
+		if meta.needsChecksum {
+			region[0] = memoryTunVirtioFlagNeedsCsum
+		}
+		region[1] = meta.gsoType
+		headerLength := meta.checksumStart
+		if meta.gsoType != 0 && int(meta.checksumStart) < len(payload) {
+			if meta.gsoType == memoryTunVirtioGsoUDP {
+				headerLength += 8
+			} else {
+				headerLength += uint16(gtcpipheader.TCP(payload[meta.checksumStart:]).DataOffset())
+			}
+		}
+		binary.LittleEndian.PutUint16(region[2:], headerLength)
+		binary.LittleEndian.PutUint16(region[4:], meta.gsoSize)
+		binary.LittleEndian.PutUint16(region[6:], meta.checksumStart)
+		binary.LittleEndian.PutUint16(region[8:], meta.checksumOffset)
+	}
+	packet.Resize(packet.Start()+width, len(payload))
 }
 
 // Capabilities reports what this device declared, after normalisation.

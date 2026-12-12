@@ -106,7 +106,7 @@ func (q *OutboundQueue) loopHandle() {
 	for {
 		count := q.drain(packets)
 		if count > 0 {
-			q.prependDeviceHeader(packets[:count])
+			q.exposeDeviceHeader(packets[:count])
 			q.handler(packets[:count])
 			clear(packets[:count])
 			continue
@@ -119,29 +119,28 @@ func (q *OutboundQueue) loopHandle() {
 	}
 }
 
-// prependDeviceHeader gives every frame the device header the device declared, at the last moment
-// before the hand-off.
+// exposeDeviceHeader moves the device header that was written at enqueue time into the frame's
+// window, at the last moment before the hand-off.
 //
-// It cannot happen when the packet is built: the queue holds a fragmented packet as slices of the IP
-// bytes, and a fragment that carried the header would be sent twice. The bytes are reserved at
-// allocation (MemoryTun.newOutboundPacket) and only moved into the window here, so the device sees
-// [header][IP packet] without the stack copying the packet.
-func (q *OutboundQueue) prependDeviceHeader(buffers []*buf.Buffer) {
+// It cannot be part of the window when the packet is built: the queue holds a fragmented packet as
+// slices of the IP bytes, and a fragment whose window already contained the header would be sent
+// with it twice. The bytes are written at enqueue (MemoryTun.encodeDeviceHeader) and only exposed
+// here, so the device sees [header][IP packet] without the stack copying the packet. Nothing is
+// cleared here: the header already carries the frame's segmentation facts.
+func (q *OutboundQueue) exposeDeviceHeader(buffers []*buf.Buffer) {
 	header := q.tun.capabilities.DeviceHeader
 	if header == 0 {
 		return
 	}
 	for _, buffer := range buffers {
 		if buffer.Start() < header {
-			// The reservation is made at allocation, so this is a frame built somewhere else. Sending
-			// it without the header would hand the device a frame whose first bytes are an IP header
-			// the device reads as its own; the frame is dropped instead.
+			// A frame built somewhere else has no reservation. Sending it without the header would hand
+			// the device a frame whose first bytes are an IP header the device reads as its own; the
+			// frame is dropped instead by leaving its window alone and letting the caller see it, which
+			// is why this is a contract rather than a silent skip.
 			continue
 		}
-		// The reservation is made at allocation and never written, but the buffer it comes from is
-		// pooled: the bytes are stale until they are cleared here. ExtendHeader moves the window
-		// backwards and hands back exactly the region the device will fill.
-		clear(buffer.ExtendHeader(header))
+		buffer.ExtendHeader(header)
 	}
 }
 
@@ -202,7 +201,14 @@ func (q *OutboundQueue) popLocked() (*buf.Buffer, *GoConn, uint64) {
 	return nil, nil, 0
 }
 
+// enqueue queues one frame with no segmentation facts, for the callers that have none to give.
 func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
+	return q.enqueueFrame(packet, fragments, ForwardFrameMeta{}, class, owner, segmentEnd)
+}
+
+// enqueueFrame queues one frame and carries the segmentation facts to the fragments it builds, so a
+// device that declares a header receives the same header on every fragment of an offloaded packet.
+func (q *OutboundQueue) enqueueFrame(packet *buf.Buffer, fragments [][]byte, meta ForwardFrameMeta, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
 	q.access.Lock()
 	ring := &q.control
 	switch class {
@@ -290,6 +296,7 @@ func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class go
 		for _, fragment := range fragments {
 			fragmentPacket := q.tun.newOutboundPacket(len(fragment))
 			common.Must1(fragmentPacket.Write(fragment))
+			q.tun.encodeDeviceHeader(fragmentPacket, meta)
 			q.pushLocked(ring, fragmentPacket, owner, segmentEnd)
 		}
 		packet.Release()

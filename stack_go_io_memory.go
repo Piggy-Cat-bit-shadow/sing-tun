@@ -78,13 +78,15 @@ func (o *goMemoryIO) start() error {
 }
 
 // waitDeadline blocks until the published instant expires and does not act on readiness. The
-// inbound ring is readable for the whole read-retry backoff, so the token a queued frame leaves
-// behind is drained first: it belongs to the frame the engine is not allowed to read yet.
+// inbound ring is readable for the whole read-retry backoff, so readiness cannot be allowed to
+// return this wait early - but nothing may be consumed either: a token on engineWake can also be a
+// control message or a close, and draining it would hold that wake back for the rest of the backoff.
+// A pending token therefore returns the wait immediately and the caller re-decides, which is the
+// same shape every other wake in the engine has.
 func (o *goMemoryIO) waitDeadline(timeout time.Duration) error {
 	if timeout <= 0 {
 		return nil
 	}
-	o.tun.engineWake.drain()
 	select {
 	case <-o.tun.engineWake:
 	case <-o.tun.closeSignal:
@@ -191,8 +193,14 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		// the caller or copied out: the reservation made by writePackets is returned so the
 		// device byte budget tracks what is still queued.
 		o.tun.releaseQueuedBytesLocked(int64(buffer.Cap()))
-		if header := o.tun.capabilities.DeviceHeader; header > 0 && buffer.Len() > header {
-			// The device puts its own header in front of the IP packet, in this direction too.
+		if header := o.tun.capabilities.DeviceHeader; header > 0 {
+			// The device puts its own header in front of the IP packet, in this direction too. A frame
+			// that is not longer than the header carries no packet at all: delivering it would hand the
+			// engine a truncated frame to parse as an IP header.
+			if buffer.Len() <= header {
+				buffer.Release()
+				continue
+			}
 			buffer.Advance(header)
 		}
 		if options.NeedHeadroom() {
@@ -232,7 +240,7 @@ const (
 	goOutboundData
 )
 
-func (o *goMemoryIO) enqueue(segments [][]byte, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
+func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
 	if o.tun.closed.Load() || !o.tun.attached.Load() {
 		return os.ErrClosed
 	}
@@ -244,6 +252,9 @@ func (o *goMemoryIO) enqueue(segments [][]byte, class goOutboundClass, owner *Go
 	for _, segment := range segments {
 		common.Must1(packet.Write(segment))
 	}
+	// The device header is written now, while the segmentation facts are still in hand: a
+	// bytes-only callback has no other way to learn them.
+	o.tun.encodeDeviceHeader(packet, meta)
 	queue := o.tun.outbound
 	if o.tun.route != nil {
 		routed := o.tun.route(packet.Bytes())
@@ -270,25 +281,25 @@ func (o *goMemoryIO) enqueue(segments [][]byte, class goOutboundClass, owner *Go
 			return errGoFrameDropped
 		}
 	}
-	return queue.enqueue(packet, fragments, class, owner, segmentEnd)
+	return queue.enqueueFrame(packet, fragments, meta, class, owner, segmentEnd)
 }
 
 func (o *goMemoryIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
-	return o.enqueue(frame, goOutboundControl, nil, 0)
+	return o.enqueue(frame, meta, goOutboundControl, nil, 0)
 }
 
 func (o *goMemoryIO) writePacket(packet []byte, meta ForwardFrameMeta) error {
 	segments := [1][]byte{packet}
-	return o.enqueue(segments[:], goOutboundControl, nil, 0)
+	return o.enqueue(segments[:], meta, goOutboundControl, nil, 0)
 }
 
 func (o *goMemoryIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
 	segments := [1][]byte{packet}
-	return o.enqueue(segments[:], goOutboundDatagram, nil, 0)
+	return o.enqueue(segments[:], meta, goOutboundDatagram, nil, 0)
 }
 
 func (o *goMemoryIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoConn, segmentEnd uint64) error {
-	return o.enqueue(frame, goOutboundData, owner, segmentEnd)
+	return o.enqueue(frame, meta, goOutboundData, owner, segmentEnd)
 }
 
 func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) error {
@@ -296,7 +307,7 @@ func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) error {
 	for index := range frames {
 		frame := &frames[index]
 		segments := [2][]byte{frame.header[:frame.length], frame.payload}
-		writeErr = E.Errors(writeErr, o.enqueue(segments[:], goOutboundDatagram, nil, 0))
+		writeErr = E.Errors(writeErr, o.enqueue(segments[:], ForwardFrameMeta{}, goOutboundDatagram, nil, 0))
 	}
 	return writeErr
 }
