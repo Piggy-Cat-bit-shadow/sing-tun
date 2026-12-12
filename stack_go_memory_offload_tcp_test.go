@@ -224,9 +224,10 @@ func TestGoMemoryOffloadChangesWhatTheDeviceSees(t *testing.T) {
 	t.Logf("segment aggregation: %d of %d frames carried more than one segment, largest %d bytes",
 		aggregated, len(frames), largestFrame(frames))
 	if aggregated == 0 {
-		t.Skipf("no frame carried more than one segment although the device declared segment offload "+
-			"(%d frames, largest %d bytes): recorded as the open T08 measurement, see the summary in "+
-			"evidence/t08", len(frames), largestFrame(frames))
+		// A host that can run this case can also deliver an aggregate, so zero is a failure here, not a
+		// skip: R12-A1 asked for exactly this so a functional regression cannot hide behind a skip.
+		t.Fatalf("no frame carried more than one segment although the device declared segment offload "+
+			"(%d frames, largest %d bytes): the sender did not aggregate", len(frames), largestFrame(frames))
 	}
 }
 
