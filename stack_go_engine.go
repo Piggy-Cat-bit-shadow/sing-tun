@@ -475,7 +475,9 @@ func (e *goEngine) park() (bool, int, error) {
 	tunReadable, eventCount, err := e.platformIO.wait(0, e.socketEvents)
 	e.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)
 	if timeout != 0 && !tunReadable && eventCount == 0 && len(e.transmitWritable) == 0 && err == nil && e.controlStack.head.Load() == nil {
-		tunReadable, eventCount, err = e.platformIO.wait(e.idleTimeout(timeout), e.socketEvents)
+		waitFor := e.waitDeadline(timeout)
+		e.platformIO.armWaitDeadline(waitFor)
+		tunReadable, eventCount, err = e.platformIO.wait(waitFor.after, e.socketEvents)
 	}
 	if tunReadable || eventCount > 0 {
 		e.readBuffersHeld = true
@@ -486,23 +488,31 @@ func (e *goEngine) park() (bool, int, error) {
 	return tunReadable, eventCount, err
 }
 
-func (e *goEngine) idleTimeout(timeout time.Duration) time.Duration {
-	if !e.readBuffersHeld {
-		return timeout
-	}
+// waitDeadline names the instant the second wait must return at, and how far away it is.
+//
+// The duration is exactly what the previous idleTimeout returned: the wheel's deadline, shortened to
+// the read-buffer release instant while the engine still holds read buffers (releasing them promptly
+// is what keeps an idle stack's slab usage down). The instant is returned as well so the device can
+// tell a deadline that did not move from one that did; without it, the only thing a park can do with
+// a positive timeout is re-arm the timer.
+func (e *goEngine) waitDeadline(timeout time.Duration) goWaitDeadline {
 	now := e.coarseTime.Load()
+	deadline := goWaitDeadline{at: now + int64(timeout), after: timeout}
+	if !e.readBuffersHeld {
+		return deadline
+	}
 	if e.idleSince < 0 {
 		e.idleSince = now
 	}
 	releaseAt := e.idleSince + int64(goReadBufferIdle)
 	if now >= releaseAt || e.slabPool.pressureLevel() != MemoryPressureNone {
 		e.releaseReadBuffers()
-		return timeout
+		return deadline
 	}
 	if timeout == goWaitIndefinite || time.Duration(releaseAt-now) < timeout {
-		return time.Duration(releaseAt - now)
+		return goWaitDeadline{at: releaseAt, after: time.Duration(releaseAt - now)}
 	}
-	return timeout
+	return deadline
 }
 
 func (e *goEngine) releaseReadBuffers() {
@@ -717,6 +727,10 @@ func (e *goEngine) shutdown() {
 		if err != nil || waiters == nil {
 			time.Sleep(time.Millisecond)
 		} else {
+			e.platformIO.armWaitDeadline(goWaitDeadline{
+				at:    e.coarseTime.Load() + int64(min(time.Duration(remaining), 10*time.Millisecond)),
+				after: min(time.Duration(remaining), 10*time.Millisecond),
+			})
 			e.platformIO.wait(min(time.Duration(remaining), 10*time.Millisecond), nil)
 			e.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)
 			if len(e.transmitWritable) == 0 {

@@ -49,6 +49,7 @@ const (
 )
 
 type goDarwinIO struct {
+	goNoDeadlineArm
 	stack                 *Go
 	tunFd                 int
 	kqueueFd              int

@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"math"
 	"os"
 	"sync/atomic"
 	"time"
@@ -55,12 +56,52 @@ type goMemoryIO struct {
 	handed        []*buf.Buffer
 	blocked       map[*OutboundQueue]*goBlockedWriters
 	writableSpare []*OutboundQueue
+	// base is the instant this device's deadline instants are measured from, so a deadline that did
+	// not move compares equal across parks.
+	base time.Time
+	// armedUntil is the instant the timer is currently armed for, or goWaitDeadlineNone. It is
+	// written only on the engine goroutine (armWaitDeadline, wait, and close after the engine has
+	// exited), which is what makes a plain int64 enough.
+	armedUntil int64
 }
 
 func (o *goMemoryIO) start() error {
+	o.base = time.Now()
+	o.armedUntil = goWaitDeadlineNone
+	// The device owns exactly one deadline timer for its whole life, created here rather than by the
+	// first wait that needs one. The engine parks after every burst; allocating a runtime timer on
+	// that path, or re-arming one per park, puts the timer heap on the stack's hot path. What a park
+	// does instead is publish an instant, and only when that instant moved.
+	o.timer = goWaitTimerNew(time.Duration(math.MaxInt64))
 	o.tun.attach()
 	return nil
 }
+
+// nowNanos names an instant on the clock the device's deadlines are measured from.
+func (o *goMemoryIO) nowNanos() int64 {
+	return int64(time.Since(o.base))
+}
+
+// armWaitDeadline publishes the instant the following wait must return at. It is the whole of the
+// park path's timer work: compare the instant, and re-arm only when it moved.
+func (o *goMemoryIO) armWaitDeadline(deadline goWaitDeadline) {
+	if deadline.after < 0 {
+		// An indefinite wait owns no deadline. Leaving the previous one armed would wake the engine
+		// at a time it is not waiting for.
+		if o.armedUntil != goWaitDeadlineNone {
+			o.armedUntil = goWaitDeadlineNone
+			goWaitTimerStop(o.timer)
+		}
+		return
+	}
+	if deadline.at == o.armedUntil {
+		// The deadline did not move, so the timer already armed for it is still the right one.
+		return
+	}
+	o.armedUntil = deadline.at
+	goWaitTimerReset(o.timer, deadline.after)
+}
+
 
 func (o *goMemoryIO) inboundReady() (bool, error) {
 	if o.tun.closed.Load() {
@@ -82,17 +123,25 @@ func (o *goMemoryIO) wait(timeout time.Duration, events []goSocketEvent) (bool, 
 		case <-o.tun.closeSignal:
 		}
 	} else {
-		if o.timer == nil {
-			o.timer = goWaitTimerNew(timeout)
-		} else {
-			goWaitTimerReset(o.timer, timeout)
+		if o.armedUntil == goWaitDeadlineNone {
+			// The engine publishes the deadline before it waits; this branch is the safety net for a
+			// caller that did not. Without it, a positive timeout would block until something else
+			// woke the engine. It costs nothing on the parked path, where the deadline is always
+			// already armed, and a park that did pay it would be caught by the count in
+			// TestGoEngineParkDoesNotCreateOrStopTheDeviceTimer.
+			o.armWaitDeadline(goWaitDeadline{
+				at:    int64(time.Since(o.base)) + int64(timeout),
+				after: timeout,
+			})
 		}
 		select {
 		case <-o.tun.engineWake:
-			goWaitTimerStop(o.timer)
 		case <-o.tun.closeSignal:
-			goWaitTimerStop(o.timer)
 		case <-o.timer.C:
+			// The deadline was consumed, so nothing is armed any more. Go's timer channels do not
+			// keep a value nobody received (the channel is unbuffered and Stop/Reset since 1.23
+			// guarantee no stale receive), so the next park re-arms from a clean state.
+			o.armedUntil = goWaitDeadlineNone
 		}
 	}
 	ready, err = o.inboundReady()
@@ -345,6 +394,7 @@ func (o *goMemoryIO) close() error {
 	// budget in any outbound queue must be handed to the engine as well.
 	o.tun.notifyOutboundByteWaiters()
 	if o.timer != nil {
+		o.armedUntil = goWaitDeadlineNone
 		goWaitTimerStop(o.timer)
 	}
 	clear(o.blocked)

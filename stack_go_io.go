@@ -37,8 +37,33 @@ const (
 
 var errGoQueueUnavailable = E.New("go: tun queue unavailable")
 
+// goWaitDeadline is the instant a parked wait must return at.
+//
+// `after` is what the fd-based pollers need: how long to poll for. `at` is the same instant named on
+// the engine's monotonic clock, so a device that owns a single long-lived timer can tell "the
+// deadline did not move" from "it did" and skip re-arming. The engine parks after every burst, so
+// that comparison is the difference between one timer operation per park and one per deadline.
+type goWaitDeadline struct {
+	at    int64
+	after time.Duration
+}
+
+// goWaitDeadlineNone is "no deadline is armed": the next wait is indefinite.
+const goWaitDeadlineNone = int64(-1) << 62
+
+// goNoDeadlineArm is the fd-based platform IOs' armWaitDeadline. Their wait already hands the
+// timeout to the poller, so there is no separate deadline event to publish; only the memory device,
+// whose wait is signalled by channels, needs one.
+type goNoDeadlineArm struct{}
+
+func (goNoDeadlineArm) armWaitDeadline(goWaitDeadline) {}
+
 type goPlatformIO interface {
 	start() error
+	// armWaitDeadline publishes the instant a following wait on this IO must return at. A wait with
+	// a positive timeout is only guaranteed to return at that instant when it is preceded by this
+	// call: the memory device's wait blocks on events, and the event for a deadline is this one.
+	armWaitDeadline(deadline goWaitDeadline)
 	wait(timeout time.Duration, events []goSocketEvent) (tunReadable bool, count int, err error)
 	registerSocket(socket *goSocket, token uint32, interest uint8) error
 	updateSocket(socket *goSocket, interest uint8) error

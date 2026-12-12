@@ -25,6 +25,7 @@ const (
 const goAFDReadEvents = afd.POLL_RECEIVE | afd.POLL_DISCONNECT | afd.POLL_ABORT | afd.POLL_LOCAL_CLOSE | afd.POLL_CONNECT_FAIL
 
 type goWindowsIO struct {
+	goNoDeadlineArm
 	stack        *Go
 	tun          *NativeTun
 	iocp         windows.Handle

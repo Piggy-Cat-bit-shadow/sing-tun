@@ -35,6 +35,7 @@ type goLinuxDevice struct {
 }
 
 type goLinuxIO struct {
+	goNoDeadlineArm
 	device       *goLinuxDevice
 	tun          *NativeTun
 	tunFd        int
