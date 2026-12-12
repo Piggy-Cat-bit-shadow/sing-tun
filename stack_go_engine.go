@@ -49,6 +49,13 @@ const (
 // exists so a test can count how often a blocked teardown wakes the engine.
 var goDyingReapWake func()
 
+// goReadBufferReleaseHook, when set, is called once per read-buffer release. The release is the one
+// deadline the parked path owns for its own housekeeping: after a burst the engine holds read buffers
+// and parks until the release instant, so a test observes "the park returned at its deadline" by
+// observing the release. It is an atomic pointer, not a plain func value, because the engine
+// goroutine reads it while a test sets it.
+var goReadBufferReleaseHook atomic.Pointer[func()]
+
 const (
 	goMessageStackClose uint8 = iota
 	goMessageStackReset
@@ -517,6 +524,9 @@ func (e *goEngine) releaseReadBuffers() {
 	e.packetIO.reset()
 	e.platformIO.releaseReadBuffers()
 	e.slabPool.purge()
+	if hook := goReadBufferReleaseHook.Load(); hook != nil {
+		(*hook)()
+	}
 }
 
 func (e *goEngine) postMessage(message *goMessage) {
