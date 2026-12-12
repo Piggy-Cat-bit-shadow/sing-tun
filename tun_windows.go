@@ -667,6 +667,16 @@ func (t *NativeTun) injectFrame(frame []byte) bool {
 func (t *NativeTun) receiveInto(buffer []byte) (int, error) {
 	t.running.Add(1)
 	defer t.running.Done()
+	if t.readInjection != nil {
+		select {
+		case frame := <-t.readInjection:
+			if len(frame) > len(buffer) {
+				return 0, nil
+			}
+			return copy(buffer, frame), nil
+		default:
+		}
+	}
 	for {
 		if t.close.Load() == 1 {
 			return 0, os.ErrClosed
