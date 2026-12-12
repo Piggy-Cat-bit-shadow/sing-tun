@@ -25,6 +25,10 @@ const (
 const goAFDReadEvents = afd.POLL_RECEIVE | afd.POLL_DISCONNECT | afd.POLL_ABORT | afd.POLL_LOCAL_CLOSE | afd.POLL_CONNECT_FAIL
 
 type goWindowsIO struct {
+	// readPaused is set while a read retry backs off: the ring stays readable, and reporting that would
+	// give the engine a zero timeout on every wait.
+	readPaused atomic.Bool
+
 	goNoDeadlineArm
 	stack        *Go
 	tun          *NativeTun
@@ -118,31 +122,21 @@ func (o *goWindowsIO) bridgeReadWait() {
 	}
 }
 
-// setDeviceReadEnabled is a no-op here: this IO's read interest is the AFD receive ring, which is
-// armed per read rather than registered in a poll set, so there is nothing to disable - a retry that
-// is not due simply does not arm a read. Recorded as the residual on this platform.
-func (o *goWindowsIO) setDeviceReadEnabled(bool) error { return nil }
+// setDeviceReadEnabled pauses this IO's device readiness. This IO has no poll set to remove a
+// descriptor from - the AFD receive ring is armed per read - so the pause is a flag the wait consults:
+// while it is set the ring is not reported as readable and no read is armed. Without it the wait sees a
+// readable ring, sets a zero timeout, and turns the backoff into a poll loop.
+func (o *goWindowsIO) setDeviceReadEnabled(enabled bool) error {
+	o.readPaused.Store(!enabled)
+	return nil
+}
 
-// waitDeadline waits for the backoff while still serving the IOCP completions that carry socket events.
+// waitDeadline waits for the backoff while serving the IOCP completions that carry socket events and
+// control wakes: the device is paused, so the wait blocks for its timeout instead of returning at once,
+// and any completion - a socket, or the wake a control message posts - ends it early.
 func (o *goWindowsIO) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
-	// This IO cannot take the device out of a poll set, so its wait reports a readable ring at once and
-	// returns. Returning that to the engine would give it a zero timeout and turn the backoff into a
-	// spin, so the deadline is waited out here - bounded to a millisecond slice so the wait still
-	// yields to the socket completions it is meant to serve.
-	deadline := time.Now().Add(timeout)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return 0, nil
-		}
-		_, eventCount, err := o.wait(min(remaining, time.Millisecond), events)
-		if err != nil {
-			return 0, err
-		}
-		if eventCount > 0 {
-			return eventCount, nil
-		}
-	}
+	_, eventCount, err := o.wait(timeout, events)
+	return eventCount, err
 }
 
 func (o *goWindowsIO) armReadWait() (bool, error) {
@@ -167,8 +161,9 @@ func (o *goWindowsIO) armReadWait() (bool, error) {
 }
 
 func (o *goWindowsIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
-	tunReadable := !o.ringDrained
-	if o.ringDrained {
+	paused := o.readPaused.Load()
+	tunReadable := !o.ringDrained && !paused
+	if o.ringDrained && !paused {
 		signaled, err := o.armReadWait()
 		if err != nil {
 			return false, 0, err
