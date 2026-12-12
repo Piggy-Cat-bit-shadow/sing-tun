@@ -24,30 +24,62 @@ package tun
 import (
 	"bytes"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
 )
 
-type recordedFrame struct {
-	bytes []byte
+// frameRecorder is the device side of the controls. The device delivers on its own goroutine, so the
+// recorded frames are taken under a lock and read through a snapshot: the assertions below are about
+// the frames, not about which goroutine happened to append them.
+type frameRecorder struct {
+	access sync.Mutex
+	frames [][]byte
 }
 
-func newCapabilityDevice(t *testing.T, capabilities MemoryTunCapabilities) (*MemoryTun, *[]recordedFrame) {
+func (r *frameRecorder) record(packets []*buf.Buffer) {
+	r.access.Lock()
+	for _, packet := range packets {
+		r.frames = append(r.frames, bytes.Clone(packet.Bytes()))
+	}
+	r.access.Unlock()
+	buf.ReleaseMulti(packets)
+}
+
+func (r *frameRecorder) snapshot() [][]byte {
+	r.access.Lock()
+	defer r.access.Unlock()
+	return append([][]byte(nil), r.frames...)
+}
+
+// waitFrames blocks until at least want frames were recorded, so an assertion about a frame is a
+// statement about a delivered frame rather than about a sample taken too early.
+func (r *frameRecorder) waitFrames(t *testing.T, want int) [][]byte {
 	t.Helper()
-	frames := make([]recordedFrame, 0, 16)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		frames := r.snapshot()
+		if len(frames) >= want {
+			return frames
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the device received %d frames, want %d", len(frames), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func newCapabilityDevice(t *testing.T, capabilities MemoryTunCapabilities) (*MemoryTun, *frameRecorder) {
+	t.Helper()
+	recorder := new(frameRecorder)
 	device := NewMemoryTun(MemoryTunOptions{
 		MTU:          1500,
 		Capabilities: capabilities,
-		Outbound: func(packets []*buf.Buffer) {
-			for _, packet := range packets {
-				frames = append(frames, recordedFrame{bytes: bytes.Clone(packet.Bytes())})
-			}
-			buf.ReleaseMulti(packets)
-		},
+		Outbound:     recorder.record,
 	})
-	return device, &frames
+	return device, recorder
 }
 
 func newCapabilityStack(t *testing.T, device *MemoryTun) *Go {
@@ -64,7 +96,6 @@ func TestMemoryTunDeclaredCapabilitiesReachTheEngine(t *testing.T) {
 		SegmentOffload:  true,
 	})
 	stack := newCapabilityStack(t, device)
-	_ = stack
 
 	platform := stack.engines[0].platformIO
 	if prefix := platform.transmitPrefix(); prefix != 10 {
@@ -86,7 +117,7 @@ func TestMemoryTunDeclaredCapabilitiesReachTheEngine(t *testing.T) {
 // TestMemoryTunWithoutCapabilitiesIsTheHistoricalDevice is the negative control: the zero value has
 // to be the device every existing caller has, not a device with an implicit header.
 func TestMemoryTunWithoutCapabilitiesIsTheHistoricalDevice(t *testing.T) {
-	device, frames := newCapabilityDevice(t, MemoryTunCapabilities{})
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{})
 	stack := newCapabilityStack(t, device)
 
 	platform := stack.engines[0].platformIO
@@ -104,15 +135,9 @@ func TestMemoryTunWithoutCapabilitiesIsTheHistoricalDevice(t *testing.T) {
 	if err := device.WaitWritePackets([][]byte{wakeupICMPEcho(client, local, 1)}); err != nil {
 		t.Fatalf("inject the echo request: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(*frames) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the stack never answered the echo request")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if version := (*frames)[0].bytes[0] >> 4; version != 4 {
-		t.Fatalf("the first byte of an undeclared device's frame is %#x, want an IPv4 header", (*frames)[0].bytes[0])
+	frames := recorder.waitFrames(t, 1)
+	if version := frames[0][0] >> 4; version != 4 {
+		t.Fatalf("the first byte of an undeclared device's frame is %#x, want an IPv4 header", frames[0][0])
 	}
 }
 
@@ -120,7 +145,7 @@ func TestMemoryTunWithoutCapabilitiesIsTheHistoricalDevice(t *testing.T) {
 // receives starts with the header it declared, and the IP packet starts right after it.
 func TestMemoryTunOutboundFramesCarryTheDeviceHeader(t *testing.T) {
 	const header = 10
-	device, frames := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
 	stack := newCapabilityStack(t, device)
 
 	platform := stack.engines[0].platformIO
@@ -128,14 +153,7 @@ func TestMemoryTunOutboundFramesCarryTheDeviceHeader(t *testing.T) {
 	if err := platform.writePacket(echo, ForwardFrameMeta{}); err != nil {
 		t.Fatalf("write a packet through the platform IO: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(*frames) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the device never received the frame")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	frame := (*frames)[0].bytes
+	frame := recorder.waitFrames(t, 1)[0]
 	if len(frame) != header+len(echo) {
 		t.Fatalf("frame length = %d, want the %d-byte header plus the %d-byte packet", len(frame), header, len(echo))
 	}
@@ -153,9 +171,8 @@ func TestMemoryTunOutboundFramesCarryTheDeviceHeader(t *testing.T) {
 // never answer.
 func TestMemoryTunInboundFramesAreParsedPastTheDeviceHeader(t *testing.T) {
 	const header = 10
-	device, frames := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
-	stack := newCapabilityStack(t, device)
-	_ = stack
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
+	newCapabilityStack(t, device)
 
 	echo := wakeupICMPEcho(netip.MustParseAddr("172.19.0.2"), netip.MustParseAddr("172.19.0.1"), 3)
 	framed := make([]byte, header+len(echo))
@@ -163,14 +180,8 @@ func TestMemoryTunInboundFramesAreParsedPastTheDeviceHeader(t *testing.T) {
 	if err := device.WaitWritePackets([][]byte{framed}); err != nil {
 		t.Fatalf("inject a framed echo request: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(*frames) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the stack did not answer an echo request framed with a device header")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if !bytes.Equal((*frames)[0].bytes[:header], make([]byte, header)) {
+	frame := recorder.waitFrames(t, 1)[0]
+	if !bytes.Equal(frame[:header], make([]byte, header)) {
 		t.Fatal("the reply left the device without the declared header")
 	}
 }
@@ -180,11 +191,11 @@ func TestMemoryTunInboundFramesAreParsedPastTheDeviceHeader(t *testing.T) {
 // several fragments, and the header belongs to each frame, once.
 func TestMemoryTunDeviceHeaderSurvivesFragmentation(t *testing.T) {
 	const header = 10
-	device, frames := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header})
 	stack := newCapabilityStack(t, device)
 	platform := stack.engines[0].platformIO
 
-	// 4000 bytes of IPv4 with a UDP header: larger than the 1500-byte MTU by a factor of three.
+	// 4000 bytes of IPv4: larger than the 1500-byte MTU by a factor of three.
 	payload := make([]byte, 4000-28)
 	packet := make([]byte, 4000)
 	packet[0] = 0x45
@@ -197,26 +208,20 @@ func TestMemoryTunDeviceHeaderSurvivesFragmentation(t *testing.T) {
 	if err := platform.writePacket(packet, ForwardFrameMeta{}); err != nil {
 		t.Fatalf("write an oversized packet: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(*frames) < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the device received %d frames, want the packet fragmented", len(*frames))
+	frames := recorder.waitFrames(t, 2)
+	for index, frame := range frames {
+		if len(frame) <= header {
+			t.Fatalf("fragment %d is %d bytes, too short to carry a %d-byte header", index, len(frame), header)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	for index, frame := range *frames {
-		if len(frame.bytes) <= header {
-			t.Fatalf("fragment %d is %d bytes, too short to carry a %d-byte header", index, len(frame.bytes), header)
+		if !bytes.Equal(frame[:header], make([]byte, header)) {
+			t.Fatalf("fragment %d did not start with the device header: %x", index, frame[:header])
 		}
-		if !bytes.Equal(frame.bytes[:header], make([]byte, header)) {
-			t.Fatalf("fragment %d did not start with the device header: %x", index, frame.bytes[:header])
+		if version := frame[header] >> 4; version != 4 {
+			t.Fatalf("fragment %d starts with %#x after the header, want an IPv4 header", index, frame[header])
 		}
-		if version := frame.bytes[header] >> 4; version != 4 {
-			t.Fatalf("fragment %d starts with %#x after the header, want an IPv4 header", index, frame.bytes[header])
-		}
-		total := int(frame.bytes[header+2])<<8 | int(frame.bytes[header+3])
-		if total != len(frame.bytes)-header {
-			t.Fatalf("fragment %d declares %d IP bytes but carries %d", index, total, len(frame.bytes)-header)
+		total := int(frame[header+2])<<8 | int(frame[header+3])
+		if total != len(frame)-header {
+			t.Fatalf("fragment %d declares %d IP bytes but carries %d", index, total, len(frame)-header)
 		}
 	}
 }
@@ -227,7 +232,7 @@ func TestMemoryTunDeviceHeaderSurvivesFragmentation(t *testing.T) {
 // may receive several segments at once, and it does.
 func TestMemoryTunSegmentCountIsOneFramePerWrite(t *testing.T) {
 	const header = 10
-	device, frames := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header, SegmentOffload: true})
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{DeviceHeader: header, SegmentOffload: true})
 	stack := newCapabilityStack(t, device)
 	platform := stack.engines[0].platformIO
 
@@ -239,17 +244,11 @@ func TestMemoryTunSegmentCountIsOneFramePerWrite(t *testing.T) {
 	if err := platform.writeFrame(segments, ForwardFrameMeta{}); err != nil {
 		t.Fatalf("write a three-segment frame: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(*frames) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the device never received the frame")
-		}
-		time.Sleep(time.Millisecond)
+	frame := recorder.waitFrames(t, 1)[0]
+	time.Sleep(50 * time.Millisecond)
+	if frames := recorder.snapshot(); len(frames) != 1 {
+		t.Fatalf("three segments left as %d frames, want 1 frame of 120 payload bytes", len(frames))
 	}
-	if len(*frames) != 1 {
-		t.Fatalf("three segments left as %d frames, want 1 frame of 120 payload bytes", len(*frames))
-	}
-	frame := (*frames)[0].bytes
 	if len(frame) != header+120 {
 		t.Fatalf("the frame is %d bytes, want the header plus 120", len(frame))
 	}
