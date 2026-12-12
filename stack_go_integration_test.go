@@ -3,6 +3,8 @@
 package tun
 
 import (
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -16,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -272,27 +273,81 @@ func (b *memoryBridge) pumpInbound() {
 func (b *memoryBridge) writeOutbound(packets []*buf.Buffer) {
 	defer buf.ReleaseMulti(packets)
 	for _, packet := range packets {
+		frame := bytes.Clone(packet.Bytes())
 		if b.observeOutbound != nil {
-			b.observeOutbound(bytes.Clone(packet.Bytes()))
+			b.observeOutbound(bytes.Clone(frame))
 		}
-		if header := b.memoryTun.Capabilities().DeviceHeader; header > 0 && packet.Len() > header {
-			// The device header belongs to the memory device; the kernel device behind this bridge has
-			// no such framing and would read it as the IP header.
-			packet.Advance(header)
-		}
+		// This bridge emulates a device that DOES offload, because the memory device declares it. A
+		// kernel TUN does not: it has no virtio header, no GSO and no checksum offload. So the bridge
+		// has to do what the kernel TUN cannot - split the aggregate, complete the checksum, and
+		// rewrite the IP lengths - or the peer sees malformed frames and the connection never
+		// completes. Frames produced without offload pass straight through.
+		frames := b.completeOffload(frame)
 		b.outbound.pass()
-		select {
-		case <-b.done:
-			return
-		default:
-		}
-		frame := make([]byte, PacketOffset+packet.Len())
-		copy(frame[PacketOffset:], packet.Bytes())
-		err := b.forwardOutbound(frame)
-		if err != nil {
-			return
+		for _, framed := range frames {
+			frame := make([]byte, PacketOffset+len(framed))
+			copy(frame[PacketOffset:], framed)
+			if err := b.forwardOutbound(frame); err != nil {
+				return
+			}
 		}
 	}
+}
+
+// completeOffload turns one frame the memory device produced into the frames a plain kernel TUN can
+// accept: the device header is removed, a GSO aggregate is split at its gso size, and each resulting
+// segment gets its IP length and transport checksum recomputed. A frame with no header and no offload
+// flags is returned unchanged, so the control that declares nothing measures a straight path.
+func (b *memoryBridge) completeOffload(frame []byte) [][]byte {
+	width := b.memoryTun.Capabilities().DeviceHeader
+	if width == 0 || len(frame) <= width {
+		return [][]byte{frame}
+	}
+	deviceHeader := frame[:width]
+	payload := frame[width:]
+	var (
+		needsChecksum bool
+		gsoType       uint8
+		gsoSize       uint16
+		checksumStart uint16
+		checksumOffset uint16
+	)
+	if width >= memoryTunVirtioHeaderLen {
+		needsChecksum = deviceHeader[0]&memoryTunVirtioFlagNeedsCsum != 0
+		gsoType = deviceHeader[1]
+		gsoSize = uint16(deviceHeader[4]) | uint16(deviceHeader[5])<<8
+		checksumStart = uint16(deviceHeader[6]) | uint16(deviceHeader[7])<<8
+		checksumOffset = uint16(deviceHeader[8]) | uint16(deviceHeader[9])<<8
+	}
+	split := func(segment []byte) []byte {
+		out := bytes.Clone(segment)
+		ip := header.IPv4(out)
+		if len(out) >= header.IPv4MinimumSize && ip.IsValid(len(out)) {
+			ip.SetTotalLength(uint16(len(out)))
+			ip.SetChecksum(0)
+			ip.SetChecksum(^ip.CalculateChecksum())
+			if needsChecksum && int(checksumStart) >= header.IPv4MinimumSize && len(out) > int(checksumStart) {
+				tcp := header.TCP(out[checksumStart:])
+				if len(tcp) >= header.TCPMinimumSize {
+					pseudo := header.PseudoHeaderChecksum(header.TCPProtocolNumber,
+						ip.SourceAddressSlice(), ip.DestinationAddressSlice(), uint16(len(tcp)))
+					tcp.SetChecksum(0)
+					tcp.SetChecksum(^checksum.Checksum(tcp, pseudo))
+					_ = checksumOffset
+				}
+			}
+		}
+		return out
+	}
+	if gsoType != 0 && gsoSize > 0 && int(gsoSize) < len(payload) {
+		var segments [][]byte
+		for offset := 0; offset < len(payload); offset += int(gsoSize) {
+			end := min(offset+int(gsoSize), len(payload))
+			segments = append(segments, split(payload[offset:end]))
+		}
+		return segments
+	}
+	return [][]byte{split(payload)}
 }
 
 func (b *memoryBridge) forwardOutbound(frame []byte) error {

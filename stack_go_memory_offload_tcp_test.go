@@ -51,17 +51,39 @@ func (l *frameLog) reset() {
 
 // tcpSegmentCount counts the TCP segments a frame carries: a GSO frame holds several, and a plain
 // frame holds one whose payload is the rest.
-func tcpSegmentCount(frame []byte, headerLength int) int {
-	if headerLength > 0 {
-		if len(frame) <= headerLength {
-			return 0
-		}
-		frame = frame[headerLength:]
+// deviceFrame is what one frame says about itself before it is parsed: the device header carries the
+// segmentation facts, which is the only way a bytes-only device learns them.
+type deviceFrame struct {
+	payload       []byte
+	needsChecksum bool
+	gsoType       uint8
+	gsoSize       int
+}
+
+func decodeDeviceFrame(frame []byte, headerLength int) deviceFrame {
+	if headerLength == 0 {
+		return deviceFrame{payload: frame}
 	}
-	if len(frame) < header.IPv4MinimumSize+header.TCPMinimumSize {
+	if len(frame) <= headerLength {
+		return deviceFrame{}
+	}
+	decoded := deviceFrame{payload: frame[headerLength:]}
+	if headerLength >= memoryTunVirtioHeaderLen {
+		decoded.needsChecksum = frame[0]&memoryTunVirtioFlagNeedsCsum != 0
+		decoded.gsoType = frame[1]
+		decoded.gsoSize = int(frame[4]) | int(frame[5])<<8
+	}
+	return decoded
+}
+
+// tcpSegmentCount reports how many TCP segments the frame carries, read from the device header's gso
+// size. Dividing the payload by the frame length cannot do it: the frame IS the aggregate, so that
+// ratio is always one.
+func tcpSegmentCount(decoded deviceFrame) int {
+	if len(decoded.payload) < header.IPv4MinimumSize+header.TCPMinimumSize {
 		return 0
 	}
-	parsed, ok := parseForwardPacket(frame)
+	parsed, ok := parseForwardPacket(decoded.payload)
 	if !ok || parsed.protocol != uint8(header.TCPProtocolNumber) {
 		return 0
 	}
@@ -72,10 +94,10 @@ func tcpSegmentCount(frame []byte, headerLength int) int {
 	if payload == 0 {
 		return 1
 	}
-	// A GSO frame carries several MSS-sized segments: the stack puts gsoSize in the device header, and
-	// without reading it the segment count is recovered from the payload against the frame length.
-	segments := (payload+len(frame)-1) / len(frame)
-	return max(segments, 1)
+	if decoded.gsoSize > 0 && payload > decoded.gsoSize {
+		return (payload + decoded.gsoSize - 1) / decoded.gsoSize
+	}
+	return 1
 }
 
 // requireTunDevice skips the case where a TUN device cannot be created. The fixture's peer is a kernel
@@ -161,14 +183,13 @@ func sendRealTCPPayload(t *testing.T, capabilities MemoryTunCapabilities, payloa
 // header and the offloads, the frames carry the header, at least one frame carries more than one
 // segment, and that frame's header states the gso size.
 func TestGoMemoryOffloadChangesWhatTheDeviceSees(t *testing.T) {
-	// Checksum offload is deliberately NOT declared here: the kernel device behind the test bridge does
-	// not compute transport checksums, so claiming it would have the stack leave them blank and the
-	// kernel peer would drop every segment - the handshake would not even complete, which says nothing
-	// about segmentation. The checksum-offload branch is covered by the unit control that asserts the
-	// header's flag bit.
+	// Both offloads are declared: the bridge completes the checksum and splits the aggregate before it
+	// reaches the kernel peer, which is what a device that makes these claims is required to do. A
+	// control that declared only segmentation would never see the metadata fields it is asserting on.
 	frames := sendRealTCPPayload(t, MemoryTunCapabilities{
-		DeviceHeader:   10,
-		SegmentOffload: true,
+		DeviceHeader:    10,
+		ChecksumOffload: true,
+		SegmentOffload:  true,
 	}, 96*1024)
 	if len(frames) == 0 {
 		t.Fatal("the device received no frame at all")
@@ -181,11 +202,17 @@ func TestGoMemoryOffloadChangesWhatTheDeviceSees(t *testing.T) {
 		if version := frame[10] >> 4; version != 4 && version != 6 {
 			t.Fatalf("after the device header the frame starts with %#x, not an IP header", frame[10])
 		}
-		if segments := tcpSegmentCount(frame, 10); segments > 1 {
+		decoded := decodeDeviceFrame(frame, 10)
+		if segments := tcpSegmentCount(decoded); segments > 1 {
 			aggregated++
-			gsoSize := int(frame[4]) | int(frame[5])<<8
-			if gsoSize == 0 {
+			if decoded.gsoSize == 0 {
 				t.Fatalf("an aggregated frame reports gso size 0: %d segments in %d bytes", segments, len(frame))
+			}
+			if decoded.gsoType != goGSOTypeIPv4 {
+				t.Fatalf("an aggregated frame reports gso type %#x, want %#x", decoded.gsoType, goGSOTypeIPv4)
+			}
+			if !decoded.needsChecksum {
+				t.Fatal("an aggregated frame does not ask the device to complete the checksum")
 			}
 		}
 	}
@@ -215,7 +242,7 @@ func TestGoMemoryWithoutOffloadSeesOneSegmentPerFrame(t *testing.T) {
 			t.Fatalf("frame %d starts with %#x, want an IP header: an undeclared device must not be "+
 				"given a header", index, frame[0])
 		}
-		if segments := tcpSegmentCount(frame, 0); segments > 1 {
+		if segments := tcpSegmentCount(decodeDeviceFrame(frame, 0)); segments > 1 {
 			t.Fatalf("frame %d carries %d segments although the device declared no segment offload",
 				index, segments)
 		}
