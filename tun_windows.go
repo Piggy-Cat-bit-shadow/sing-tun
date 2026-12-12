@@ -40,7 +40,14 @@ type NativeTun struct {
 	close       atomic.Int32
 	fwpmSession uintptr
 
-	routeFamilies            []winipcfg.AddressFamily
+	// readFilter, when set, drops a received frame and reports the device as drained. It exists so a test can
+	// reproduce a host whose interface carries traffic the stack never asked for (MLD, IGMP, NetBIOS), and it is
+	// nil in production.
+	readFilter func([]byte) bool
+	// readInjection, when set, is drained before the driver's own ring. It lets a test deliver frames at a rate it
+	// controls instead of whatever the host happens to emit.
+	readInjection chan []byte
+	routeFamilies []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
 	interfaceChangeListener  *winipcfg.InterfaceChangeCallback
@@ -443,6 +450,16 @@ retry:
 	}
 	start := nanotime()
 	shouldSpin := t.rate.current.Load() >= spinloopRateThreshold && uint64(start-t.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
+	if t.readInjection != nil {
+		select {
+		case frame := <-t.readInjection:
+			if len(frame) > len(p) {
+				return 0, nil
+			}
+			return copy(p, frame), nil
+		default:
+		}
+	}
 	for {
 		if t.close.Load() == 1 {
 			return 0, os.ErrClosed
@@ -619,6 +636,34 @@ func (t *NativeTun) readWaitHandle() windows.Handle {
 	return t.readWait
 }
 
+// injectFrame queues a frame and wakes the read wait, so a test can deliver traffic at a rate it controls instead of
+// waiting for whatever the host emits. It reports false when the device is not in test mode.
+//
+// The wake matters: the engine's Windows wait arms a completion on the driver's read-wait event, so a frame that
+// appears in the queue without that event would sit there until the host happened to send something else.
+// hasInjectedFrames reports whether the test queue has frames waiting. The device's read-wait event is auto-reset
+// (wintun api/session.c creates it that way), so a signal sent while nothing is armed is simply lost - readiness has
+// to be answered from the queue itself.
+func (t *NativeTun) hasInjectedFrames() bool {
+	if t.readInjection == nil {
+		return false
+	}
+	return len(t.readInjection) > 0
+}
+
+func (t *NativeTun) injectFrame(frame []byte) bool {
+	if t.readInjection == nil {
+		return false
+	}
+	select {
+	case t.readInjection <- frame:
+		_ = windows.SetEvent(t.readWait)
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *NativeTun) receiveInto(buffer []byte) (int, error) {
 	t.running.Add(1)
 	defer t.running.Done()
@@ -644,6 +689,11 @@ func (t *NativeTun) receiveInto(buffer []byte) (int, error) {
 		}
 		n := copy(buffer, packet)
 		t.session.ReleaseReceivePacket(packet)
+		if t.readFilter != nil && !t.readFilter(buffer[:n]) {
+			// Dropped like the host's own background: the caller sees a drained device rather than a frame the
+			// stack would have had to reject.
+			return 0, nil
+		}
 		return n, nil
 	}
 }

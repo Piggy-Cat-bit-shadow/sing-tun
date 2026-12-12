@@ -62,6 +62,9 @@ type kernelAccept struct {
 
 type kernelStackFixture struct {
 	stack                *Go
+	// device is the platform device the fixture opened. Some cases have to reach the device itself - the read
+	// pool tests drive its inbound ring - and keeping the handle here is cheaper than a second constructor.
+	device Tun
 	memoryTun            *MemoryTun
 	bridge               *memoryBridge
 	options              Options
@@ -115,6 +118,7 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixture.device = device
 	t.Cleanup(func() { device.Close() })
 	configureKernelInterface(t, device, fixture.options)
 	if config.configure != nil {

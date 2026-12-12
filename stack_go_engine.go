@@ -186,6 +186,20 @@ type goEngine struct {
 	transmitWritable     []*goBlockedWriters
 	readBuffersHeld      bool
 	idleSince            int64
+	// readReleaseNode is the buffer-release timer. It exists because the idle path could not reclaim under
+	// traffic: waitDeadline is only consulted on the BLOCKING wait, so a device that is readable at every probe
+	// never reached the release instant at all, and any frame reset the quiet clock even when that frame was
+	// unrelated multicast the stack then dropped.
+	readReleaseNode goWheelNode
+	// lastReadBufferUse is when the read pool was last actually USED - the only clock that says whether holding
+	// it is still earning anything.
+	lastReadBufferUse int64
+	// readWindowStart and readWindowFrames measure the demand of the current window, and readBatchLimit is how
+	// many slots the next read may take. Together they size the pool to what the traffic asks for instead of to
+	// the batch capacity that one earlier burst happened to touch.
+	readWindowStart  int64
+	readWindowFrames int
+	readBatchLimit   int
 	parkedNanos          int64
 	loadWindowStart      int64
 	ackCoalescing        bool
@@ -283,6 +297,8 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 		engine.readRetryScheduled = false
 		engine.readRetryDue = true
 	}
+	engine.readReleaseNode.expire = engine.expireReadRelease
+	engine.readBatchLimit = goReadBatch
 	engine.reapTickNode.expire = func(int64) {
 		if goDyingReapWake != nil {
 			goDyingReapWake()
@@ -530,6 +546,15 @@ func (e *goEngine) park() (bool, int, error) {
 	if tunReadable || eventCount > 0 {
 		e.readBuffersHeld = true
 		e.idleSince = -1
+		// Readiness alone can hold the pool without a usable frame ever being read (a chatty host, a device that
+		// keeps reporting data the stack drops). The release timer has to cover that case, or the pool waits for a
+		// traffic-free window that never comes.
+		if e.readReleaseNode.slot == nil {
+			if e.readWindowStart == 0 {
+				e.readWindowStart = e.coarseTime.Load()
+			}
+			e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
+		}
 	}
 	e.engineState.Store(goEngineRunning)
 	e.refreshCoarseTime()
@@ -578,8 +603,78 @@ func (e *goEngine) waitDeadline(timeout time.Duration) goWaitDeadline {
 	return deadline
 }
 
+// The read pool sizes itself to the traffic of the last window, not to what the device happens to report.
+//
+// # Why a window and not a quiet period
+//
+// The previous reclaim waited for the DEVICE to go quiet. On a host that emits MLD, IGMP or NetBIOS chatter there is
+// no quiet interval, so the release never happened and a burst's worth of read slots stayed resident for the life of
+// the tunnel - on every platform, not only Windows. A window asks a different question: how many frames did this
+// stack actually read in the last goReadBufferIdle, and how many slots does that need?
+//
+// # Why the size only ever changes at a window boundary
+//
+// Growing or shrinking mid-window is what makes a pool thrash: one 64-frame burst followed by a trickle would
+// allocate and free on every read. At a boundary the pool moves to the next power of two that covers the window's
+// demand (with a floor and the batch capacity as the bounds), which is at most one resize per window and converges.
+//
+// # Why a read counts as use even when the stack drops the frame
+//
+// The slots are the device's inbound ring; a frame that arrives has already been read into a slot. Counting only the
+// frames the stack accepts would keep the pool large on traffic that is delivered and then dropped, which is the
+// same residency by another name. The window therefore counts frames read, and the release asks only whether the
+// next window can be served with fewer slots.
+func (e *goEngine) noteReadBufferUse(count int) {
+	e.refreshCoarseTime()
+	now := e.coarseTime.Load()
+	if e.readWindowStart == 0 || now-e.readWindowStart >= int64(goReadBufferIdle) {
+		e.readWindowStart = now
+		e.readWindowFrames = 0
+	}
+	e.readWindowFrames += count
+	e.lastReadBufferUse = now
+	e.readBuffersHeld = true
+	if e.readReleaseNode.slot == nil {
+		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
+	}
+}
+
+// goReadPoolTarget is the smallest power of two that covers a window's demand, within the pool's bounds.
+func goReadPoolTarget(frames int) int {
+	target := goReadBatchFloor
+	for target < goReadBatch && target < frames {
+		target *= 2
+	}
+	return min(target, goReadBatch)
+}
+
+// expireReadRelease ends the window: it resizes the pool to that window's demand, or releases it when the window
+// carried nothing.
+func (e *goEngine) expireReadRelease(now int64) {
+	if !e.readBuffersHeld {
+		return
+	}
+	if now-e.readWindowStart < int64(goReadBufferIdle) {
+		// Still inside the window; the timer fires again at its end.
+		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
+		return
+	}
+	frames := e.readWindowFrames
+	e.readWindowFrames = 0
+	e.readWindowStart = now
+	// The slots are freed either way: the next read re-creates exactly the number this window's demand asks for,
+	// and a device that has carried nothing keeps only the floor.
+	e.releaseReadBuffers()
+	e.readBatchLimit = goReadPoolTarget(frames)
+	if frames > 0 {
+		// Demand continues: the next window is measured from here, with a pool sized to this one.
+		e.wheel.schedule(&e.readReleaseNode, now+int64(goReadBufferIdle))
+	}
+}
+
 func (e *goEngine) releaseReadBuffers() {
 	e.readBuffersHeld = false
+	e.wheel.cancel(&e.readReleaseNode)
 	e.flushPacketUploads()
 	e.flushPacketFrames()
 	clear(e.frames)
@@ -820,13 +915,16 @@ func (e *goEngine) shutdown() {
 }
 
 func (e *goEngine) processBurst() error {
-	remaining := goReadBatch
+	remaining := min(e.readBatchLimit, len(e.frames))
 	budget := goEngineBurstBytes
 	e.tunPending = false
 	for remaining > 0 && budget > 0 {
 		count, drained, err := e.platformIO.readBurst(e.frames[:remaining], *e.packetReadOptions.Load())
 		if err != nil {
 			return err
+		}
+		if count > 0 {
+			e.noteReadBufferUse(count)
 		}
 		for index := range count {
 			budget -= e.frames[index].buffer.Len()

@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"sync/atomic"
 	"os"
 
 	"github.com/sagernet/sing/common"
@@ -34,6 +35,14 @@ func (goHeapSlabStore) purge() {
 
 func (goHeapSlabStore) close() {
 }
+
+// The read pool's own accounting, for tests and for the metric a deployment would want: how many slots were
+// materialised, and how many times the pool was actually given back. They are monotonic counters rather than gauges
+// because the interesting question is whether a release ever happens, not what the size is at an instant.
+var (
+	goReadSlotMaterialized atomic.Int64
+	goReadSlotReleased     atomic.Int64
+)
 
 type goReadSlots struct {
 	buffers []*buf.Buffer
@@ -80,11 +89,13 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 	} else {
 		buffer = buf.NewSize(s.stride)
 	}
+	goReadSlotMaterialized.Add(1)
 	s.buffers[index] = buffer
 	return buffer
 }
 
 func (s *goReadSlots) sleep() {
+	goReadSlotReleased.Add(1)
 	if !goArenaEnabled() {
 		buf.ReleaseMulti(s.buffers)
 		clear(s.buffers)

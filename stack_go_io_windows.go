@@ -163,6 +163,10 @@ func (o *goWindowsIO) armReadWait() (bool, error) {
 func (o *goWindowsIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
 	paused := o.readPaused.Load()
 	tunReadable := !o.ringDrained && !paused
+	if !tunReadable && !paused && o.tun.hasInjectedFrames() {
+		// A test may have queued frames without the driver knowing; the queue is the only evidence of readiness.
+		tunReadable = true
+	}
 	if o.ringDrained && !paused {
 		signaled, err := o.armReadWait()
 		if err != nil {
