@@ -199,7 +199,12 @@ type goEngine struct {
 	// the batch capacity that one earlier burst happened to touch.
 	readWindowStart  int64
 	readWindowFrames int
-	readBatchLimit   int
+	// readWindowNextFrames counts frames that arrived after the window ended but before the loop settled it; they
+	// belong to the next window.
+	readWindowNextFrames       int
+	readWindowNextStart        int64
+	readWindowSettlePending    bool
+	readBatchLimit             int
 	parkedNanos          int64
 	loadWindowStart      int64
 	ackCoalescing        bool
@@ -415,6 +420,7 @@ func (e *goEngine) run() {
 			e.reclaimPending = false
 			e.reclaim()
 		}
+		e.settleReadWindowIfDue()
 		if e.wokeHandlerThisBurst {
 			e.wokeHandlerThisBurst = false
 			runtime.Gosched()
@@ -612,27 +618,33 @@ func (e *goEngine) waitDeadline(timeout time.Duration) goWaitDeadline {
 // the tunnel - on every platform, not only Windows. A window asks a different question: how many frames did this
 // stack actually read in the last goReadBufferIdle, and how many slots does that need?
 //
-// # Why the size only ever changes at a window boundary
+// # Why settlement cannot happen inside the read path
 //
-// Growing or shrinking mid-window is what makes a pool thrash: one 64-frame burst followed by a trickle would
-// allocate and free on every read. At a boundary the pool moves to the next power of two that covers the window's
-// demand (with a floor and the batch capacity as the bounds), which is at most one resize per window and converges.
+// Releasing the pool frees the very slots the frames of the current burst live in, so a settlement that ran while
+// processBurst still owned those frames would free them under its loop. The engine therefore settles at its own loop
+// boundary: a frame that arrives after the window ended sets a pending flag and is counted into the NEXT window, and
+// the loop settles the window that closed before it starts the next burst. That keeps the accounting right - one
+// window is settled with its own frames - and keeps the free out of the read path.
 //
-// # Why a read counts as use even when the stack drops the frame
+// # Why the size only changes at a boundary
 //
-// The slots are the device's inbound ring; a frame that arrives has already been read into a slot. Counting only the
-// frames the stack accepts would keep the pool large on traffic that is delivered and then dropped, which is the
-// same residency by another name. The window therefore counts frames read, and the release asks only whether the
-// next window can be served with fewer slots.
+// Growing or shrinking mid-window is what makes a pool thrash: one burst followed by a trickle would allocate and free
+// on every read. At a boundary the pool moves to the next power of two that covers the window's demand (floored and
+// capped), at most one resize per window.
 func (e *goEngine) noteReadBufferUse(count int) {
 	e.refreshCoarseTime()
 	now := e.coarseTime.Load()
-	if e.readWindowStart == 0 || now-e.readWindowStart >= int64(goReadBufferIdle) {
+	if e.readWindowStart == 0 {
 		e.readWindowStart = now
-		e.readWindowFrames = 0
 	}
-	e.readWindowFrames += count
-	e.lastReadBufferUse = now
+	if now-e.readWindowStart >= int64(goReadBufferIdle) {
+		// This frame belongs to the next window: settle the closed one at the loop boundary and start counting here.
+		e.readWindowSettlePending = true
+		e.readWindowNextFrames += count
+		e.readWindowNextStart = now
+	} else {
+		e.readWindowFrames += count
+	}
 	e.readBuffersHeld = true
 	if e.readReleaseNode.slot == nil {
 		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
@@ -648,33 +660,54 @@ func goReadPoolTarget(frames int) int {
 	return min(target, goReadBatch)
 }
 
-// expireReadRelease ends the window: it resizes the pool to that window's demand, or releases it when the window
-// carried nothing.
+// expireReadRelease ends the window if the timer fired at its boundary; otherwise it re-arms.
 func (e *goEngine) expireReadRelease(now int64) {
 	if !e.readBuffersHeld {
 		return
 	}
 	if now-e.readWindowStart < int64(goReadBufferIdle) {
-		// Still inside the window; the timer fires again at its end.
 		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
 		return
 	}
+	e.readWindowSettlePending = true
+}
+
+// settleReadWindowIfDue ends the window that has elapsed and sizes the next pool to its demand. It runs at the
+// engine's loop boundary, where no read-path frame is in flight.
+func (e *goEngine) settleReadWindowIfDue() {
+	if !e.readWindowSettlePending {
+		return
+	}
+	e.refreshCoarseTime()
+	e.readWindowSettlePending = false
 	frames := e.readWindowFrames
-	e.readWindowFrames = 0
-	e.readWindowStart = now
+	e.readWindowFrames = e.readWindowNextFrames
+	e.readWindowNextFrames = 0
+	e.readWindowStart = e.readWindowNextStart
+	if e.readWindowStart == 0 {
+		e.readWindowStart = e.coarseTime.Load()
+	}
 	if e.slabPool.pressureLevel() != MemoryPressureNone {
-		// Pressure is a reason to give the slots back regardless of what the window asked for. The old code only
-		// asked this question on the blocking wait, so a device that stayed readable kept the pool through a
-		// memory warning entirely.
+		// Pressure is a reason to give the slots back regardless of what the window asked for. The old code asked
+		// this question only on the blocking wait, which a readable device never reaches.
 		frames = 0
 	}
-	// The slots are freed either way: the next read re-creates exactly the number this window's demand asks for,
-	// and a device that has carried nothing keeps only the floor.
-	e.releaseReadBuffers()
-	e.readBatchLimit = goReadPoolTarget(frames)
+	// The pool is only rebuilt when the demand it must serve has changed. A steady load that keeps asking for the same
+	// capacity must not be torn down and re-created once per window: that is churn, and it is the over-reclaim this
+	// whole change has to avoid as much as the retention it fixes.
+	target := goReadPoolTarget(frames)
+	switch {
+	case frames == 0 || target < e.readBatchLimit:
+		// Giving slots back: either nothing arrived, or the traffic needs less than the pool holds.
+		e.releaseReadBuffers()
+		e.readBatchLimit = target
+	case target > e.readBatchLimit:
+		// Growing: the read path's configure() sizes the slots, so raising the limit is enough and the pool that is
+		// already warm is not thrown away to build a bigger one.
+		e.readBatchLimit = target
+	}
 	if frames > 0 {
-		// Demand continues: the next window is measured from here, with a pool sized to this one.
-		e.wheel.schedule(&e.readReleaseNode, now+int64(goReadBufferIdle))
+		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
 	}
 }
 

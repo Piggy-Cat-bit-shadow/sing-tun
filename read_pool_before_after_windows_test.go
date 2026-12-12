@@ -67,21 +67,23 @@ func TestTheReadPoolHeldAfterABurstThenATrickle(t *testing.T) {
 	materializedAfterBurst := goReadSlotMaterialized.Load() - materializedBefore
 	releasedAfterBurst := goReadSlotReleased.Load() - releasedBefore
 
-	// Then a trickle for four windows: one frame every 250 ms, which is what a chatty host looks like. The sample is
-	// taken WHILE the trickle is still running, so a release here cannot be the tail silence after it: the frames have
-	// to keep arriving for the counter to move under traffic.
+	// Then a trickle for four windows: one frame every 250 ms, which is what a chatty host looks like. The baseline is
+	// taken HERE, at the start of the trickle: measured from before the burst, the burst's own releases would be enough
+	// to satisfy the assertion even if the trickle released nothing. The sample is also taken while the frames are
+	// still arriving, so it cannot be the tail silence after them.
+	trickleStart := goReadSlotReleased.Load()
 	releasedDuringTrickle := int64(0)
 	trickleEnd := time.Now().Add(4 * goReadBufferIdle)
 	for time.Now().Before(trickleEnd) {
 		native.injectFrame(backgroundFrame(64))
 		time.Sleep(250 * time.Millisecond)
-		if delta := goReadSlotReleased.Load() - releasedBefore; delta > releasedDuringTrickle {
+		if delta := goReadSlotReleased.Load() - trickleStart; delta > releasedDuringTrickle {
 			releasedDuringTrickle = delta
 		}
 	}
 	releasedAfterTrickle := releasedDuringTrickle
 
-	t.Logf("RESULT materializedAfterBurst=%d releasesAfterBurst=%d releasesAfterTrickle=%d",
+	t.Logf("RESULT materializedAfterBurst=%d releasesAfterBurst=%d releasesDuringTrickle=%d",
 		materializedAfterBurst, releasedAfterBurst, releasedAfterTrickle)
 	if materializedAfterBurst == 0 {
 		t.Fatal("the burst did not reach the pool")

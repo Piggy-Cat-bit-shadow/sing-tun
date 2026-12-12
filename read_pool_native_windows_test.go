@@ -55,10 +55,14 @@ func waitForPool(t *testing.T, fixture *kernelStackFixture, predicate func(*goEn
 // TestTheReadPoolIsReleasedWhenTheDeviceCarriesNothing is the fully idle case: no frame is ever usable, and the pool
 // must still be released. This is the case the old reclaim could not handle once the interface reported anything.
 func TestTheReadPoolIsReleasedWhenTheDeviceCarriesNothing(t *testing.T) {
-	fixture, native := newPoolFixture(t)
-	// Host chatter passes the seam as "not background" here, which is what made the old path spin forever; instead,
-	// nothing at all is delivered after the fixture starts.
-	native.readFilter = func([]byte) bool { return false }
+	// Nothing at all is delivered: the filter is installed before the engine starts, so the first window is measured
+	// with it already in place.
+	config := kernelStackConfig{mtu: 1500, afterDevice: func(device Tun) {
+		if tun, ok := device.(*NativeTun); ok {
+			tun.readFilter = func([]byte) bool { return false }
+		}
+	}}
+	fixture := newKernelStackFixture(t, config)
 	if !waitForPool(t, fixture, func(engine *goEngine) bool {
 		return !engine.readBuffersHeld && engine.readBatchLimit == goReadBatchFloor
 	}) {
