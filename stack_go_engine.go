@@ -542,6 +542,11 @@ func (e *goEngine) park() (bool, int, error) {
 	if e.tunPending || e.readRetryDue {
 		timeout = 0
 	}
+	if e.readWindowSettlePending {
+		// A settlement is already due. Blocking here waits for I/O that may never come, and the loop would never reach
+		// the boundary that settles the window - the demand would stay recorded but unapplied.
+		timeout = 0
+	}
 	if e.readRetryScheduled {
 		// A recoverable read error is backing off, and the inbound ring still holds the frame whose
 		// read failed - so the device reports itself readable for the whole backoff. Readiness must

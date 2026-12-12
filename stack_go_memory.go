@@ -42,6 +42,9 @@ func (goHeapSlabStore) close() {
 var (
 	goReadSlotMaterialized atomic.Int64
 	goReadSlotReleased     atomic.Int64
+	// goReadSlotHeld is the read pool's live slot count across the process. A test that asks "was the pool given back"
+	// needs this gauge: the allocator's own active count also covers buffers that live connections still own.
+	goReadSlotHeld atomic.Int64
 )
 
 type goReadSlots struct {
@@ -95,6 +98,7 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 		buffer = buf.NewSize(s.stride)
 	}
 	goReadSlotMaterialized.Add(1)
+	goReadSlotHeld.Add(1)
 	s.materialized.Add(1)
 	s.buffers[index] = buffer
 	return buffer
@@ -110,6 +114,7 @@ func (s *goReadSlots) sleep() {
 		}
 		if released > 0 {
 			goReadSlotReleased.Add(int64(released))
+			goReadSlotHeld.Add(-int64(released))
 			s.released.Add(int64(released))
 		}
 		buf.ReleaseMulti(s.buffers)
@@ -122,6 +127,7 @@ func (s *goReadSlots) sleep() {
 		return
 	}
 	goReadSlotReleased.Add(int64(s.woken))
+	goReadSlotHeld.Add(-int64(s.woken))
 	s.released.Add(int64(s.woken))
 	end := min((s.woken*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionPark(s.region[:end])

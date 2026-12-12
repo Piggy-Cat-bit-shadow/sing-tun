@@ -163,3 +163,31 @@ func TestTheSameDemandGoesToTheFloorUnderPressure(t *testing.T) {
 		t.Fatalf("releases = %d, want exactly the pressure settlement's one", releases)
 	}
 }
+
+// TestParkDoesNotBlockWhenASettlementIsDue is R60's reverse case: once the idle path has marked the window due, park()
+// must not hand an indefinite wait to the platform - there may be no further I/O, and the loop would never reach the
+// boundary that settles the window.
+func TestParkDoesNotBlockWhenASettlementIsDue(t *testing.T) {
+	engine := newSynchronousEngine(t, nil)
+	io := engine.platformIO.(*controlledIO)
+
+	engine.readWindowStart = 1
+	engine.readWindowFrames = 64
+	engine.readBuffersHeld = true
+	engine.idleSince = 1
+	engine.coarseTime.Store(int64(goReadBufferIdle) * 4)
+
+	engine.waitDeadline(0)
+	if !engine.readWindowSettlePending {
+		t.Fatal("the idle path did not mark the window for settlement")
+	}
+
+	// No wheel event is due and no frame is queued: the only reason NOT to block is the pending settlement.
+	if _, scheduled := engine.wheel.nextDeadline(); scheduled {
+		t.Fatal("the fixture scheduled a wheel event; the case needs an empty wheel")
+	}
+	engine.park()
+	if got := io.lastTimeout.Load(); got != 0 {
+		t.Fatalf("park asked the platform to wait %d ns with a settlement due; it must not block", got)
+	}
+}

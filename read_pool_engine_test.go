@@ -26,6 +26,8 @@ type controlledIO struct {
 	slots  goReadSlots
 	frames chan []byte
 	mtuVal int
+	// lastTimeout is what the last wait was asked to block for, so a test can assert park did not decide to block.
+	lastTimeout atomic.Int64
 }
 
 func newControlledIO(stack *Go, mtu int, device *MemoryTun) *controlledIO {
@@ -37,6 +39,7 @@ func newControlledIO(stack *Go, mtu int, device *MemoryTun) *controlledIO {
 }
 
 func (o *controlledIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
+	o.lastTimeout.Store(int64(timeout))
 	if len(o.frames) > 0 {
 		// Readable without blocking: the engine reads what was queued, and a park with frames waiting must not sleep.
 		return true, 0, nil

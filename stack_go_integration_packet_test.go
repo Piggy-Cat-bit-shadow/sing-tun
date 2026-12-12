@@ -595,12 +595,15 @@ func (a *kernelPacketAllocator) waitIdle(t *testing.T) {
 	for {
 		active := a.active.Load()
 		released := goReadSlotReleased.Load() - releasedBefore
-		if released > 0 && active == 0 {
+		// The claim is about the READ POOL, so the assertion reads the pool's own gauge. The allocator's active count
+		// also covers buffers that live connections still own, which is not what this case is about: it made a correct
+		// release fail whenever two buffers happened to be in flight.
+		if released > 0 && goReadSlotHeld.Load() <= int64(goReadBatchFloor) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the read pool was not given back: releases since the flow stopped=%d, %d pooled buffers retained (slots materialised=%d released=%d)",
-				released, active, goReadSlotMaterialized.Load(), goReadSlotReleased.Load())
+			t.Fatalf("the read pool was not given back: releases since the flow stopped=%d, %d read slots still held, %d pooled buffers in flight",
+				released, goReadSlotHeld.Load(), active)
 		}
 		time.Sleep(time.Millisecond)
 	}
