@@ -118,6 +118,17 @@ func (o *goWindowsIO) bridgeReadWait() {
 	}
 }
 
+// setDeviceReadEnabled is a no-op here: this IO's read interest is the AFD receive ring, which is
+// armed per read rather than registered in a poll set, so there is nothing to disable - a retry that
+// is not due simply does not arm a read. Recorded as the residual on this platform.
+func (o *goWindowsIO) setDeviceReadEnabled(bool) error { return nil }
+
+// waitDeadline waits for the backoff while still serving the IOCP completions that carry socket events.
+func (o *goWindowsIO) waitDeadline(timeout time.Duration) error {
+	_, _, err := o.wait(timeout, nil)
+	return err
+}
+
 func (o *goWindowsIO) armReadWait() (bool, error) {
 	if o.waitArmed {
 		return false, nil

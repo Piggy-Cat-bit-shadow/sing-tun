@@ -58,6 +58,8 @@ type goNoDeadlineArm struct{}
 
 func (goNoDeadlineArm) armWaitDeadline(goWaitDeadline) {}
 
+func (goNoDeadlineArm) setDeviceReadEnabled(bool) error { return nil }
+
 // waitDeadline is the wait that must not act on device readiness.
 //
 // It exists for one caller: the engine's recoverable-read backoff. The frame whose read failed is
@@ -81,6 +83,12 @@ type goPlatformIO interface {
 	armWaitDeadline(deadline goWaitDeadline)
 	// waitDeadline blocks until the published instant expires without acting on device readiness.
 	waitDeadline(timeout time.Duration) error
+	// setDeviceReadEnabled turns the device's read interest in the poller on or off. It exists so the
+	// engine's read-retry backoff does not need to leave the device readable: a readable descriptor
+	// would wake the engine immediately after every backoff step, which is the busy loop the sleep
+	// used to hide. The memory device has no descriptor to switch and answers nothing here; its
+	// backoff wait ignores readiness instead.
+	setDeviceReadEnabled(enabled bool) error
 	wait(timeout time.Duration, events []goSocketEvent) (tunReadable bool, count int, err error)
 	registerSocket(socket *goSocket, token uint32, interest uint8) error
 	updateSocket(socket *goSocket, interest uint8) error

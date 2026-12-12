@@ -267,6 +267,29 @@ func (o *goDarwinIO) wait(timeout time.Duration, events []goSocketEvent) (bool, 
 	return tunReadable, socketCount, nil
 }
 
+// setDeviceReadEnabled enables or disables the tun descriptor's read filter. Disabling it is how the
+// read-retry backoff holds off a descriptor that is readable but must not be read yet.
+func (o *goDarwinIO) setDeviceReadEnabled(enabled bool) error {
+	flags := uint16(unix.EV_DISABLE)
+	if enabled {
+		flags = unix.EV_ENABLE
+	}
+	changes := o.changes[:1]
+	changes[0] = unix.Kevent_t{Ident: uint64(o.tunFd), Filter: unix.EVFILT_READ, Flags: flags}
+	_, err := unix.Kevent(o.kqueueFd, changes, nil, nil)
+	if err != nil {
+		return E.Cause(err, "go: update device read")
+	}
+	return nil
+}
+
+// waitDeadline polls the sockets for the backoff's duration. The device filter is disabled while a
+// retry is pending, so this cannot return on device readiness.
+func (o *goDarwinIO) waitDeadline(timeout time.Duration) error {
+	_, _, err := o.wait(timeout, nil)
+	return err
+}
+
 func (o *goDarwinIO) registerSocket(socket *goSocket, token uint32, interest uint8) error {
 	if socket.fd >= len(o.socketTokens) {
 		grown := max(socket.fd+1, 2*len(o.socketTokens), 64)

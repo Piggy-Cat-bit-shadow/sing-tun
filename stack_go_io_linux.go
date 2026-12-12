@@ -131,6 +131,32 @@ func (o *goLinuxIO) startPoller() error {
 	return nil
 }
 
+// setDeviceReadEnabled adds or removes the device descriptor from the epoll set. Disabling it is how
+// the read-retry backoff holds off a descriptor that is readable but must not be read yet: without it
+// every backoff step would be woken immediately and the retry rate would become the loop rate.
+func (o *goLinuxIO) setDeviceReadEnabled(enabled bool) error {
+	if enabled {
+		err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun})
+		if err != nil {
+			return E.Cause(err, "go: enable device read")
+		}
+		return nil
+	}
+	err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, o.tunFd, nil)
+	if err != nil {
+		return E.Cause(err, "go: disable device read")
+	}
+	return nil
+}
+
+// waitDeadline polls the sockets for the backoff's duration. The device descriptor is out of the poll
+// set while a retry is pending, so this cannot return on device readiness; a socket event or the
+// deadline is what ends it.
+func (o *goLinuxIO) waitDeadline(timeout time.Duration) error {
+	_, _, err := o.wait(timeout, nil)
+	return err
+}
+
 func (o *goLinuxIO) probeTransmitOffload() error {
 	probeAddr := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	fingerprint := []byte("sing-tun-probe-tun-gro")

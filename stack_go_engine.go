@@ -176,6 +176,7 @@ type goEngine struct {
 	readRetryNode        goWheelNode
 	readRetryDue         bool
 	readRetryScheduled   bool
+	readPaused           bool
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
 	udpNat               *UDPNat
@@ -331,6 +332,13 @@ func (e *goEngine) run() {
 		retryAttempt := e.readRetryDue
 		if retryAttempt {
 			e.readRetryDue = false
+			if e.readPaused {
+				if resumeErr := e.platformIO.setDeviceReadEnabled(true); resumeErr != nil {
+					e.stack.logger.Error(E.Cause(resumeErr, "go: resume device read"))
+					return
+				}
+				e.readPaused = false
+			}
 		}
 		// While a retry is scheduled the read is not attempted, however readable the device looks:
 		// the frame that failed is still queued, and re-reading it before the backoff expires is
@@ -348,6 +356,14 @@ func (e *goEngine) run() {
 				// because IsRecoverableReadError is false for it.
 				if IsRecoverableReadError(err) {
 					e.stack.logger.Debug(E.Cause(err, "go: engine read"))
+					// Take the device out of the poll set for the backoff. Without this the descriptor
+					// stays readable and every poll returns immediately, which turns the backoff into a
+					// busy loop - the shape the removed sleep used to hide.
+					if pauseErr := e.platformIO.setDeviceReadEnabled(false); pauseErr != nil {
+						e.stack.logger.Error(E.Cause(pauseErr, "go: pause device read"))
+						return
+					}
+					e.readPaused = true
 					e.scheduleReadRetry(readRetry.NextDelay())
 				} else if E.IsClosedOrCanceled(err) {
 					return

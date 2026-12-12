@@ -96,6 +96,11 @@ func (o *goMemoryIO) waitDeadline(timeout time.Duration) error {
 	return nil
 }
 
+// setDeviceReadEnabled is a no-op here: the memory device's readiness is a shared ring, not a poll
+// registration, so there is nothing to switch. The backoff is held off by waitDeadline, which does
+// not act on readiness.
+func (o *goMemoryIO) setDeviceReadEnabled(bool) error { return nil }
+
 // nowNanos names an instant on the clock the device's deadlines are measured from.
 func (o *goMemoryIO) nowNanos() int64 {
 	return int64(time.Since(o.base))
