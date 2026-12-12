@@ -682,8 +682,11 @@ func (e *goEngine) settleReadWindowIfDue() {
 	e.readWindowSettlePending = false
 	frames := e.readWindowFrames
 	e.readWindowFrames = e.readWindowNextFrames
-	e.readWindowNextFrames = 0
 	e.readWindowStart = e.readWindowNextStart
+	// The next window's start is consumed, not remembered: leaving it set let a LATER timer-only settlement reuse a
+	// start that had already expired, and the timer re-armed on a deadline in the past.
+	e.readWindowNextFrames = 0
+	e.readWindowNextStart = 0
 	if e.readWindowStart == 0 {
 		e.readWindowStart = e.coarseTime.Load()
 	}
