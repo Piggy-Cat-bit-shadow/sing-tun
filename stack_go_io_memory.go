@@ -2,6 +2,7 @@ package tun
 
 import (
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -9,6 +10,43 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
+
+// The device's deadline timer is observed through these seams. They exist because the property the
+// parked-wait path owes is a COUNT, not a shape: the engine parks after every burst, so "how many
+// timers does one wait create, reset or stop" is the thing that has to be measured rather than
+// argued from the source. The production values are the stdlib calls, and the counter is nil unless
+// a test installs one, so the seams cost one atomic load on a path that already takes a lock.
+var (
+	goWaitTimerCounter atomic.Pointer[goWaitTimerStats]
+
+	goWaitTimerNew = func(duration time.Duration) *time.Timer {
+		if stats := goWaitTimerCounter.Load(); stats != nil {
+			stats.created.Add(1)
+		}
+		return time.NewTimer(duration)
+	}
+	goWaitTimerReset = func(timer *time.Timer, duration time.Duration) bool {
+		if stats := goWaitTimerCounter.Load(); stats != nil {
+			stats.reset.Add(1)
+		}
+		return timer.Reset(duration)
+	}
+	goWaitTimerStop = func(timer *time.Timer) bool {
+		if stats := goWaitTimerCounter.Load(); stats != nil {
+			stats.stopped.Add(1)
+		}
+		return timer.Stop()
+	}
+)
+
+// goWaitTimerStats is what one test window saw. It is a pointer published through
+// goWaitTimerCounter so a test can count without replacing a shared function value, which would
+// race with the engine goroutine.
+type goWaitTimerStats struct {
+	created atomic.Int64
+	reset   atomic.Int64
+	stopped atomic.Int64
+}
 
 type goMemoryIO struct {
 	stack         *Go
@@ -45,15 +83,15 @@ func (o *goMemoryIO) wait(timeout time.Duration, events []goSocketEvent) (bool, 
 		}
 	} else {
 		if o.timer == nil {
-			o.timer = time.NewTimer(timeout)
+			o.timer = goWaitTimerNew(timeout)
 		} else {
-			o.timer.Reset(timeout)
+			goWaitTimerReset(o.timer, timeout)
 		}
 		select {
 		case <-o.tun.engineWake:
-			o.timer.Stop()
+			goWaitTimerStop(o.timer)
 		case <-o.tun.closeSignal:
-			o.timer.Stop()
+			goWaitTimerStop(o.timer)
 		case <-o.timer.C:
 		}
 	}
@@ -307,7 +345,7 @@ func (o *goMemoryIO) close() error {
 	// budget in any outbound queue must be handed to the engine as well.
 	o.tun.notifyOutboundByteWaiters()
 	if o.timer != nil {
-		o.timer.Stop()
+		goWaitTimerStop(o.timer)
 	}
 	clear(o.blocked)
 	return nil
