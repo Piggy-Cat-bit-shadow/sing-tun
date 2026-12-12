@@ -34,7 +34,15 @@ type kernelStackConfig struct {
 	gso                  bool
 	multiQueue           bool
 	memoryLink           bool
-	noHandler            bool
+	// memoryCapabilities is what the memory device declares for the AAR-style offload paths: the
+	// device header it wants in front of every packet, and whether it computes checksums and accepts
+	// several segments per frame.
+	memoryCapabilities MemoryTunCapabilities
+	// memoryOutboundFrame, when set, is called with every frame the memory device hands to the bridge,
+	// before it is forwarded to the kernel device. It is how a test observes what the stack itself
+	// put on the wire.
+	memoryOutboundFrame func([]byte)
+	noHandler           bool
 	prepare              func(*testing.T, *Options)
 	configure            func(*testing.T, Options)
 	ctx                  context.Context
@@ -121,7 +129,8 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 	var stackTun Tun
 	stackTun = device
 	if config.memoryLink {
-		fixture.bridge = newMemoryBridge(t, device, int(fixture.options.MTU))
+		fixture.bridge = newMemoryBridgeWithCapabilities(t, device, int(fixture.options.MTU),
+			config.memoryCapabilities, config.memoryOutboundFrame)
 		fixture.memoryTun = fixture.bridge.memoryTun
 		stackTun = fixture.memoryTun
 	}
@@ -164,6 +173,9 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 }
 
 type memoryBridge struct {
+	// observeOutbound records every frame the memory device produced, when a test asked for it.
+	observeOutbound func([]byte)
+
 	device           Tun
 	memoryTun        *MemoryTun
 	inbound          bridgeGate
@@ -199,10 +211,17 @@ func (g *bridgeGate) pause(paused bool) {
 }
 
 func newMemoryBridge(t *testing.T, device Tun, mtu int) *memoryBridge {
-	bridge := &memoryBridge{device: device, done: make(chan struct{})}
+	return newMemoryBridgeWithCapabilities(t, device, mtu, MemoryTunCapabilities{}, nil)
+}
+
+func newMemoryBridgeWithCapabilities(t *testing.T, device Tun, mtu int, capabilities MemoryTunCapabilities,
+	observe func([]byte)) *memoryBridge {
+	bridge := &memoryBridge{device: device, done: make(chan struct{}), observeOutbound: observe}
 	bridge.inbound.resume = sync.NewCond(&bridge.inbound.access)
 	bridge.outbound.resume = sync.NewCond(&bridge.outbound.access)
-	bridge.memoryTun = NewMemoryTun(MemoryTunOptions{MTU: mtu, Outbound: bridge.writeOutbound})
+	bridge.memoryTun = NewMemoryTun(MemoryTunOptions{
+		MTU: mtu, Capabilities: capabilities, Outbound: bridge.writeOutbound,
+	})
 	t.Cleanup(func() { bridge.memoryTun.Close() })
 	go bridge.pumpInbound()
 	t.Cleanup(func() {
@@ -235,7 +254,15 @@ func (b *memoryBridge) pumpInbound() {
 		if observer != nil {
 			observer(storage[PacketOffset:n])
 		}
-		_, err = b.memoryTun.WritePackets([][]byte{storage[PacketOffset:n]})
+		packet := storage[PacketOffset:n]
+		if header := b.memoryTun.Capabilities().DeviceHeader; header > 0 {
+			// Inbound too: a device that declares a header frames every packet it delivers, so the
+			// bridge has to add one on the way in or the stack skips the first bytes of the packet.
+			framed := make([]byte, header+len(packet))
+			copy(framed[header:], packet)
+			packet = framed
+		}
+		_, err = b.memoryTun.WritePackets([][]byte{packet})
 		if err != nil {
 			return
 		}
@@ -245,6 +272,14 @@ func (b *memoryBridge) pumpInbound() {
 func (b *memoryBridge) writeOutbound(packets []*buf.Buffer) {
 	defer buf.ReleaseMulti(packets)
 	for _, packet := range packets {
+		if b.observeOutbound != nil {
+			b.observeOutbound(bytes.Clone(packet.Bytes()))
+		}
+		if header := b.memoryTun.Capabilities().DeviceHeader; header > 0 && packet.Len() > header {
+			// The device header belongs to the memory device; the kernel device behind this bridge has
+			// no such framing and would read it as the IP header.
+			packet.Advance(header)
+		}
 		b.outbound.pass()
 		select {
 		case <-b.done:
