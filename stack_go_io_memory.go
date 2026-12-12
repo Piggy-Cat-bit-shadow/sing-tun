@@ -187,6 +187,7 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	o.tun.inboundRearSpace.Store(int32(options.RearHeadroom))
 	o.tun.inboundAccess.Lock()
 	count := 0
+	dropped := false
 	for count < len(frames) && !o.tun.inbound.empty() {
 		buffer, _, _ := o.tun.inbound.pop()
 		// The frame's bytes leave the device queue here, whether the buffer is handed to
@@ -199,6 +200,7 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 			// engine a truncated frame to parse as an IP header.
 			if buffer.Len() <= header {
 				buffer.Release()
+				dropped = true
 				continue
 			}
 			buffer.Advance(header)
@@ -212,12 +214,12 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		count++
 	}
 	remainEmpty := o.tun.inbound.empty()
-	if count > 0 {
+	if count > 0 || dropped {
 		// Broadcast, not Signal: byte-budget waiters must also see the release.
 		o.tun.inboundWritable.Broadcast()
 	}
 	o.tun.inboundAccess.Unlock()
-	if count > 0 {
+	if count > 0 || dropped {
 		// The frames just left the device queue, so the shared byte budget has room: a data
 		// writer parked on it in an outbound queue may now proceed. (Called after the
 		// inbound lock is released: the notification takes the queue lock, and the queue
@@ -273,7 +275,12 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 	}
 	var fragments [][]byte
 	mtu := o.tun.MTU()
-	if length > mtu {
+	// A GSO frame is not fragmented by the stack when the device says it accepts several segments in
+	// one frame: the device is the one that knows the MSS, and cutting the aggregate into IP fragments
+	// would hand it the opposite of what it declared. Everything else larger than the MTU is
+	// fragmented here, because a device that cannot segment needs fragments.
+	gsoHandover := o.tun.capabilities.SegmentOffload && meta.gsoType != 0
+	if length > mtu && !gsoHandover {
 		var fragmentsBuilt bool
 		fragments, fragmentsBuilt = goFragmentPacket(&o.stack.fragmentIdentification, packet.Bytes(), mtu)
 		if !fragmentsBuilt {

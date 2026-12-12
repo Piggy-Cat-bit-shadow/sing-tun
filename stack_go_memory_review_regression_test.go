@@ -126,3 +126,77 @@ func TestMemoryTunOffloadNeedsAHeaderRoom(t *testing.T) {
 		t.Fatal("a 4-byte header cannot carry the segmentation facts, so the offload claims must be dropped")
 	}
 }
+
+// TestMemoryIOShortFrameDropWakesAByteWaiter pins the half the first fix missed: dropping a frame
+// returns its device-budget reservation, and a writer parked on that budget has to be told. Releasing
+// bytes without notifying is a wake-up that never happens - the writer stays parked with room
+// available.
+func TestMemoryIOShortFrameDropWakesAByteWaiter(t *testing.T) {
+	memoryIO, device := newBareMemoryIO(t)
+	device.capabilities = MemoryTunCapabilities{DeviceHeader: 10}
+	device.mtu.Store(1500)
+
+	// Fill the device budget with a blocking write that cannot fit until the short frame is dropped.
+	held := make([]byte, memoryTunMaxPacketSize-100)
+	held[0] = 0x45
+	if _, err := device.WritePackets([][]byte{held}); err != nil {
+		t.Fatalf("hold the budget: %v", err)
+	}
+	if _, err := device.WritePackets([][]byte{{1, 2, 3, 4}}); err != nil {
+		t.Fatalf("queue the short frame: %v", err)
+	}
+
+	packet := make([]byte, 24)
+	packet[0] = 0x45
+	done := make(chan error, 1)
+	go func() { done <- device.WaitWritePackets([][]byte{packet}) }()
+
+	// Drop the short frame through the real read path; its reservation is what frees the budget the
+	// parked writer needs.
+	frames := make([]goFrame, 2)
+	if _, _, err := memoryIO.readBurst(frames, N.ReadWaitOptions{}); err != nil {
+		t.Fatalf("readBurst: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the parked writer returned %v after the drop", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dropping a short frame released device bytes without waking the parked writer")
+	}
+}
+
+// TestMemoryIOGSOFrameIsHandedOverWhole pins the second half of the same finding: when the device
+// declares segment offload, an aggregate frame larger than the MTU leaves as ONE frame with the
+// device header, not as IP fragments. Fragmenting it would hand the device the opposite of what it
+// declared.
+func TestMemoryIOGSOFrameIsHandedOverWhole(t *testing.T) {
+	const header = 10
+	device, recorder := newCapabilityDevice(t, MemoryTunCapabilities{
+		DeviceHeader:    header,
+		ChecksumOffload: true,
+		SegmentOffload:  true,
+	})
+	stack := newCapabilityStack(t, device)
+	platform := stack.engines[0].platformIO
+
+	// 2400 bytes of payload in one GSO frame: larger than the 1500-byte MTU, so a stack that did not
+	// trust the declaration would cut it up.
+	payload := bytes.Repeat([]byte{0x22}, 2400)
+	meta := ForwardFrameMeta{gsoType: goGSOTypeIPv4, gsoSize: 1200}
+	if err := platform.writeData([][]byte{payload}, meta, nil, 0); err != nil {
+		t.Fatalf("write an aggregate frame: %v", err)
+	}
+	frames := recorder.waitFrames(t, 1)
+	time.Sleep(50 * time.Millisecond)
+	if got := len(recorder.snapshot()); got != 1 {
+		t.Fatalf("an aggregate GSO frame left as %d frames, want 1", got)
+	}
+	if len(frames[0]) != header+len(payload) {
+		t.Fatalf("the frame is %d bytes, want %d (header plus the whole aggregate)", len(frames[0]), header+len(payload))
+	}
+	if got := int(frames[0][4]) | int(frames[0][5])<<8; got != 1200 {
+		t.Fatalf("the frame's gso size is %d, want 1200", got)
+	}
+}
