@@ -616,7 +616,10 @@ func (e *goEngine) waitDeadline(timeout time.Duration) goWaitDeadline {
 	}
 	releaseAt := e.idleSince + int64(goReadBufferIdle)
 	if now >= releaseAt || e.slabPool.pressureLevel() != MemoryPressureNone {
-		e.releaseReadBuffers()
+		// Idle reclaim and the window settlement are the same act: releasing here would cancel the release node and
+		// leave the demand the window already recorded unsettled. Set the flag and let the loop boundary settle it,
+		// which also keeps the free out of the read path.
+		e.readWindowSettlePending = true
 		return deadline
 	}
 	if timeout == goWaitIndefinite || time.Duration(releaseAt-now) < timeout {
@@ -734,7 +737,7 @@ func (e *goEngine) settleReadWindowIfDue() {
 	if hook := goReadWindowSettleHook.Load(); hook != nil {
 		// After the apply, not before: a test that receives this must be able to read the size and the pool counters
 		// the settlement produced, not the ones it is about to replace.
-		(*hook)(goReadWindowSettlement{engine: e, frames: frames, target: e.readBatchLimit})
+		(*hook)(goReadWindowSettlement{engine: e, frames: demand, target: e.readBatchLimit})
 	}
 }
 
