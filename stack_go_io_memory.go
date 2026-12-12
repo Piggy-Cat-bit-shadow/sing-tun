@@ -191,6 +191,10 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		// the caller or copied out: the reservation made by writePackets is returned so the
 		// device byte budget tracks what is still queued.
 		o.tun.releaseQueuedBytesLocked(int64(buffer.Cap()))
+		if header := o.tun.capabilities.DeviceHeader; header > 0 && buffer.Len() > header {
+			// The device puts its own header in front of the IP packet, in this direction too.
+			buffer.Advance(header)
+		}
 		if options.NeedHeadroom() {
 			buffer = options.Copy(buffer)
 			options.PostReturn(buffer)
@@ -317,15 +321,15 @@ func (o *goMemoryIO) supportsSockets() bool {
 }
 
 func (o *goMemoryIO) transmitPrefix() int {
-	return 0
+	return o.tun.capabilities.DeviceHeader
 }
 
 func (o *goMemoryIO) transmitChecksumOffload() bool {
-	return false
+	return o.tun.capabilities.ChecksumOffload
 }
 
 func (o *goMemoryIO) transmitSegmentOffload() bool {
-	return false
+	return o.tun.capabilities.SegmentOffload
 }
 
 func (o *goMemoryIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error) {

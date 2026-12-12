@@ -23,7 +23,13 @@ type MemoryTunOptions struct {
 	// every outbound queue (the packet counts alone allow 4 x batch x 64 KiB, which is
 	// tens of MiB for one device). Zero selects DefaultMemoryTunMaxQueuedBytes.
 	MaxQueuedBytes int
-	Outbound       func(packets []*buf.Buffer)
+	// Capabilities is what the device can do with a frame beyond carrying it: whether it wants a
+	// device header in front of every packet, and whether it computes checksums or accepts several
+	// segments in one frame. The Go engine asks the platform IO for exactly these three facts, so a
+	// memory device that declares them is a device the engine can hand offloaded frames to. The zero
+	// value is the historical device: no header, no offload.
+	Capabilities MemoryTunCapabilities
+	Outbound     func(packets []*buf.Buffer)
 	Route          func(packet []byte) *OutboundQueue
 	// OnAttach runs once, when a stack first attaches to the device. A bridge uses it to start
 	// consuming its transport only when the device can accept frames: before a stack attaches,
@@ -42,6 +48,44 @@ type MemoryTunOptions struct {
 // normal burst and far below what the packet counts alone permit.
 const DefaultMemoryTunMaxQueuedBytes = 8 << 20
 
+// memoryTunMaxDeviceHeader is the largest device header a memory device may declare. A virtio-net
+// header is 10 or 12 bytes; the bound exists so a caller cannot turn every frame into a copy.
+const memoryTunMaxDeviceHeader = 64
+
+// MemoryTunCapabilities is what a memory device can do with a frame.
+//
+// The three fields are exactly the three questions the Go engine asks a platform IO before it
+// builds a frame (transmitPrefix, transmitChecksumOffload, transmitSegmentOffload), so declaring
+// them here is what lets a memory device - a bridge, a test device, a userspace virtio shim - be
+// driven by the same offload paths a kernel TUN is.
+type MemoryTunCapabilities struct {
+	// DeviceHeader is how many bytes the device puts in front of every IP packet, in both
+	// directions: outbound frames carry them as a zeroed header the device fills, and inbound
+	// frames must carry them so the stack can skip them. Zero means the frame starts at the IP
+	// header, which is every device that existed before this field.
+	DeviceHeader int
+	// ChecksumOffload reports that the device computes the transport checksum, so the stack must
+	// not spend the CPU on it.
+	ChecksumOffload bool
+	// SegmentOffload reports that the device accepts several TCP segments in one frame (GSO).
+	SegmentOffload bool
+}
+
+// Capabilities reports what this device declared. A declared header outside 0..64 is normalised to
+// zero by the constructor rather than rejected: NewMemoryTun has no error to return, and a device
+// that asks for an unusable header must not be handed frames it cannot frame.
+func (c MemoryTunCapabilities) normalized() MemoryTunCapabilities {
+	if c.DeviceHeader < 0 || c.DeviceHeader > memoryTunMaxDeviceHeader {
+		c.DeviceHeader = 0
+	}
+	return c
+}
+
+// Capabilities reports what this device declared, after normalisation.
+func (t *MemoryTun) Capabilities() MemoryTunCapabilities {
+	return t.capabilities
+}
+
 // packetWriteHook is a test seam for the room-check/reservation window: tests set it to
 // take a competing reservation between the check and the CAS, which is the interleaving the
 // blocking write must tolerate.
@@ -58,6 +102,7 @@ type MemoryTun struct {
 	rearSpace        int
 	batchSize        int
 	route            func(packet []byte) *OutboundQueue
+	capabilities     MemoryTunCapabilities
 	maxQueuedBytes   int64
 	queuedBytes      atomic.Int64
 	attached         atomic.Bool
@@ -89,15 +134,16 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		batchSize = memoryTunDefaultBatchSize
 	}
 	memoryTun := &MemoryTun{
-		headroom:    options.Headroom,
-		rearSpace:   options.RearSpace,
-		batchSize:   batchSize,
-		route:       options.Route,
-		inbound:     newGoPacketRing(4 * batchSize),
-		engineWake:  make(goSignal, 1),
-		closeSignal: make(chan struct{}),
-		onAttach:    options.OnAttach,
-		onClose:     options.OnClose,
+		headroom:     options.Headroom,
+		rearSpace:    options.RearSpace,
+		batchSize:    batchSize,
+		route:        options.Route,
+		capabilities: options.Capabilities.normalized(),
+		inbound:      newGoPacketRing(4 * batchSize),
+		engineWake:   make(goSignal, 1),
+		closeSignal:  make(chan struct{}),
+		onAttach:     options.OnAttach,
+		onClose:      options.OnClose,
 	}
 	outboundHandler := options.Outbound
 	if outboundHandler == nil {
@@ -418,7 +464,10 @@ func (t *MemoryTun) MaxQueuedBytes() int {
 }
 
 func (t *MemoryTun) newOutboundPacket(length int) *buf.Buffer {
-	packet := buf.NewSize(t.headroom + length + t.rearSpace)
-	packet.Resize(t.headroom, 0)
+	// The device header is reserved here and filled at the hand-off, after fragmentation: a fragment
+	// is a slice of the IP packet and must not inherit the header, so the header cannot be part of
+	// the bytes the queue holds.
+	packet := buf.NewSize(t.capabilities.DeviceHeader + t.headroom + length + t.rearSpace)
+	packet.Resize(t.capabilities.DeviceHeader+t.headroom, 0)
 	return packet
 }

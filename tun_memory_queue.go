@@ -106,6 +106,7 @@ func (q *OutboundQueue) loopHandle() {
 	for {
 		count := q.drain(packets)
 		if count > 0 {
+			q.prependDeviceHeader(packets[:count])
 			q.handler(packets[:count])
 			clear(packets[:count])
 			continue
@@ -115,6 +116,32 @@ func (q *OutboundQueue) loopHandle() {
 		case <-q.closeSignal:
 			return
 		}
+	}
+}
+
+// prependDeviceHeader gives every frame the device header the device declared, at the last moment
+// before the hand-off.
+//
+// It cannot happen when the packet is built: the queue holds a fragmented packet as slices of the IP
+// bytes, and a fragment that carried the header would be sent twice. The bytes are reserved at
+// allocation (MemoryTun.newOutboundPacket) and only moved into the window here, so the device sees
+// [header][IP packet] without the stack copying the packet.
+func (q *OutboundQueue) prependDeviceHeader(buffers []*buf.Buffer) {
+	header := q.tun.capabilities.DeviceHeader
+	if header == 0 {
+		return
+	}
+	for _, buffer := range buffers {
+		if buffer.Start() < header {
+			// The reservation is made at allocation, so this is a frame built somewhere else. Sending
+			// it without the header would hand the device a frame whose first bytes are an IP header
+			// the device reads as its own; the frame is dropped instead.
+			continue
+		}
+		// The reservation is made at allocation and never written, but the buffer it comes from is
+		// pooled: the bytes are stale until they are cleared here. ExtendHeader moves the window
+		// backwards and hands back exactly the region the device will fill.
+		clear(buffer.ExtendHeader(header))
 	}
 }
 
@@ -225,7 +252,7 @@ func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class go
 		// would hand the caller a "dropped" error while some fragments were queued.
 		var fragmentsBytes int64
 		for _, fragment := range fragments {
-			fragmentsBytes += int64(q.tun.headroom + len(fragment) + q.tun.rearSpace)
+			fragmentsBytes += int64(q.tun.capabilities.DeviceHeader + q.tun.headroom + len(fragment) + q.tun.rearSpace)
 		}
 		if !q.reserveBytesExactLocked(fragmentsBytes) {
 			if class == goOutboundData {
