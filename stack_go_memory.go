@@ -46,9 +46,10 @@ var (
 
 type goReadSlots struct {
 	// materialized and released are this pool's own accounting, for a test that must assert on one instance rather
-	// than on the package counters (which mix every pool in the process).
-	materialized int64
-	released     int64
+	// than on the package counters (which mix every pool in the process). They are atomic because the test goroutine
+	// reads them while the engine goroutine writes them.
+	materialized atomic.Int64
+	released     atomic.Int64
 	buffers []*buf.Buffer
 	region  []byte
 	stride  int
@@ -94,7 +95,7 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 		buffer = buf.NewSize(s.stride)
 	}
 	goReadSlotMaterialized.Add(1)
-	s.materialized++
+	s.materialized.Add(1)
 	s.buffers[index] = buffer
 	return buffer
 }
@@ -109,7 +110,7 @@ func (s *goReadSlots) sleep() {
 		}
 		if released > 0 {
 			goReadSlotReleased.Add(int64(released))
-			s.released += int64(released)
+			s.released.Add(int64(released))
 		}
 		buf.ReleaseMulti(s.buffers)
 		clear(s.buffers)
@@ -121,7 +122,7 @@ func (s *goReadSlots) sleep() {
 		return
 	}
 	goReadSlotReleased.Add(int64(s.woken))
-	s.released += int64(s.woken)
+	s.released.Add(int64(s.woken))
 	end := min((s.woken*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionPark(s.region[:end])
 	s.woken = 0
@@ -129,7 +130,7 @@ func (s *goReadSlots) sleep() {
 
 // snapshot reports this pool's materialisations and releases, for a test that must not read package-wide counters.
 func (s *goReadSlots) snapshot() (materialized int64, released int64) {
-	return s.materialized, s.released
+	return s.materialized.Load(), s.released.Load()
 }
 
 func (s *goReadSlots) release() {

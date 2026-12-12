@@ -56,7 +56,17 @@ var goDyingReapWake func()
 // goroutine reads it while a test sets it.
 var goReadBufferReleaseHook atomic.Pointer[func()]
 
-var goReadWindowSettleHook atomic.Pointer[func(int)]
+// goReadWindowSettlement is what one settled window applied: how many frames it carried and the pool size the
+// next window starts with.
+type goReadWindowSettlement struct {
+	// engine is the engine that settled: a process can run several, and a test that asserts on one must be able to
+	// tell its settlements apart from the others'.
+	engine *goEngine
+	frames int
+	target int
+}
+
+var goReadWindowSettleHook atomic.Pointer[func(goReadWindowSettlement)]
 
 // goReadWindowSettleHook, when set, is called once per settled read window with the number of frames that window
 // carried. A test uses it to confirm the settlement it asserts on actually happened, with the demand it expected,
@@ -688,9 +698,6 @@ func (e *goEngine) settleReadWindowIfDue() {
 	e.readWindowSettlePending = false
 	frames := e.readWindowFrames
 	demand := frames
-	if hook := goReadWindowSettleHook.Load(); hook != nil {
-		(*hook)(frames)
-	}
 	e.readWindowFrames = e.readWindowNextFrames
 	e.readWindowStart = e.readWindowNextStart
 	// The next window's start is consumed, not remembered: leaving it set let a LATER timer-only settlement reuse a
@@ -723,6 +730,11 @@ func (e *goEngine) settleReadWindowIfDue() {
 	// the device is still in use and the next window has to be measured too, whatever the last release did.
 	if demand > 0 {
 		e.wheel.schedule(&e.readReleaseNode, e.readWindowStart+int64(goReadBufferIdle))
+	}
+	if hook := goReadWindowSettleHook.Load(); hook != nil {
+		// After the apply, not before: a test that receives this must be able to read the size and the pool counters
+		// the settlement produced, not the ones it is about to replace.
+		(*hook)(goReadWindowSettlement{engine: e, frames: frames, target: e.readBatchLimit})
 	}
 }
 

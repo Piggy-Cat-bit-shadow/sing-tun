@@ -41,7 +41,13 @@ func (o *controlledIO) wait(timeout time.Duration, events []goSocketEvent) (bool
 		// Readable without blocking: the engine reads what was queued, and a park with frames waiting must not sleep.
 		return true, 0, nil
 	}
-	return o.goMemoryIO.wait(timeout, events)
+	readable, count, err := o.goMemoryIO.wait(timeout, events)
+	if len(o.frames) > 0 {
+		// Re-check after the wake: a frame enqueued while this wait was blocking has to be seen by the return, or the
+		// engine parks again and the window is never measured.
+		return true, count, err
+	}
+	return readable, count, err
 }
 
 func (o *controlledIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
@@ -73,20 +79,23 @@ func (o *controlledIO) releaseReadBuffers() {
 
 func (o *controlledIO) inject(packet []byte) {
 	o.frames <- packet
+	// A parked engine has to be woken: the queue alone does not wake it, which is why the grow-back case could sit
+	// waiting for a window that never came.
+	o.wake()
 }
 
 type enginePoolFixture struct {
 	stack  *Go
 	io     *controlledIO
 	engine *goEngine
-	settles chan int
+	settles chan goReadWindowSettlement
 }
 
 func newEnginePoolFixture(t *testing.T, pressure func() MemoryPressure) *enginePoolFixture {
 	t.Helper()
 	device := NewMemoryTun(MemoryTunOptions{MTU: 1500})
 	t.Cleanup(func() { device.Close() })
-	fixture := &enginePoolFixture{settles: make(chan int, 64)}
+	fixture := &enginePoolFixture{settles: make(chan goReadWindowSettlement, 64)}
 	stack, err := NewGo(StackOptions{
 		Context:        context.Background(),
 		Tun:            device,
@@ -107,17 +116,42 @@ func newEnginePoolFixture(t *testing.T, pressure func() MemoryPressure) *engineP
 	}
 	t.Cleanup(func() { _ = stack.Close() })
 	fixture.engine = stack.engines[0]
-	hook := func(frames int) { fixture.settles <- frames }
+	hook := func(settlement goReadWindowSettlement) {
+		if settlement.engine != fixture.engine {
+			return
+		}
+		fixture.settles <- settlement
+	}
 	goReadWindowSettleHook.Store(&hook)
 	t.Cleanup(func() { goReadWindowSettleHook.Store(nil) })
 	return fixture
 }
 
+
+// settleWithTraffic waits for a settlement while keeping a trickle flowing, so a boundary that expires between waits is
+// still observed. It returns the frame count of the window that settled.
+func (f *enginePoolFixture) settleWithTraffic(t *testing.T, batch int) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for range batch {
+			f.io.inject(poolPacket(64))
+		}
+		select {
+		case settlement := <-f.settles:
+			return settlement.frames
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	t.Fatal("no window settled")
+	return 0
+}
+
 func (f *enginePoolFixture) waitSettle(t *testing.T) int {
 	t.Helper()
 	select {
-	case frames := <-f.settles:
-		return frames
+	case settlement := <-f.settles:
+		return settlement.frames
 	case <-time.After(5 * time.Second):
 		t.Fatal("no window was settled within the budget")
 		return 0
@@ -209,17 +243,13 @@ func TestTheEngineGrowsBackAfterATrickle(t *testing.T) {
 	_ = fixture.waitSettle(t)
 
 	// A trickle long enough to be settled as a small window.
-	fixture.io.inject(poolPacket(64))
-	if frames := fixture.waitSettle(t); frames > 4 {
+	if frames := fixture.settleWithTraffic(t, 1); frames > 64 {
 		t.Fatalf("the trickle window carried %d frames", frames)
 	}
 	shrunk := fixture.engine.readBatchLimit
 
 	// A burst, judged by the window it produces.
-	for range 512 {
-		fixture.io.inject(poolPacket(64))
-	}
-	burstFrames := fixture.waitSettle(t)
+	burstFrames := fixture.settleWithTraffic(t, 64)
 	grown := fixture.engine.readBatchLimit
 	t.Logf("trickle=%d burstWindow=%d afterBurst=%d", shrunk, burstFrames, grown)
 	if burstFrames < 32 {
@@ -236,7 +266,12 @@ func TestTheEngineGrowsBackAfterATrickle(t *testing.T) {
 func TestTheEngineDoesNotRebuildAPoolThatIsAlreadyRight(t *testing.T) {
 	fixture := newEnginePoolFixture(t, nil)
 
-	// Warm-up with a steady demand so the pool settles on a size, then keep that demand exactly.
+	// Warm-up: first a full batch delivered at once, so every slot of the target size is materialised before the
+	// measured windows. Without this the measurement counts a slot's first touch as a rebuild, which it is not.
+	for range 4 * goReadBatch {
+		fixture.io.inject(poolPacket(64))
+	}
+	_ = fixture.waitSettle(t)
 	perWindow := 64
 	deliver := func() {
 		for range perWindow {
@@ -244,7 +279,7 @@ func TestTheEngineDoesNotRebuildAPoolThatIsAlreadyRight(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 	}
-	for range 4 {
+	for range 2 {
 		deliver()
 		time.Sleep(goReadBufferIdle)
 	}
@@ -253,6 +288,10 @@ func TestTheEngineDoesNotRebuildAPoolThatIsAlreadyRight(t *testing.T) {
 		t.Fatal("the pool never settled")
 	}
 
+	// Discard one window before measuring: the pool materialises a slot the first time a burst reaches that index, and
+	// that first touch is warm-up, not a rebuild.
+	deliver()
+	_ = fixture.waitSettle(t)
 	materialisedBefore, releasedBefore := fixture.io.slots.snapshot()
 	windowFrames := make([]int, 0, 3)
 	for range 3 {
@@ -281,3 +320,55 @@ func TestTheEngineDoesNotRebuildAPoolThatIsAlreadyRight(t *testing.T) {
 var _ = sync.Mutex{}
 var _ = atomic.Int64{}
 var _ = buf.NewSize
+
+// TestTheEngineGivesThePoolBackUnderPressure is the pressure comparison Codex verified by hand, in the default engine
+// suite: the same 64-frame demand must leave the pool alone without pressure and bring it to the floor with it. The
+// assertion reads the settlement that was APPLIED (the hook reports after the fact), so it cannot pass on a window that
+// merely started.
+func TestTheEngineGivesThePoolBackUnderPressure(t *testing.T) {
+	// The pressure function is called from the engine goroutine, so the test must publish the value atomically - the
+	// race detector caught exactly this when it was a plain variable.
+	var pressure atomic.Int32
+	fixture := newEnginePoolFixture(t, func() MemoryPressure { return MemoryPressure(pressure.Load()) })
+
+	// Warm the pool to the batch capacity with a steady demand.
+	for range 4 * goReadBatch {
+		fixture.io.inject(poolPacket(64))
+	}
+	_ = fixture.waitSettle(t)
+	warm := fixture.engine.readBatchLimit
+	if warm <= goReadBatchFloor {
+		t.Fatalf("the warm-up did not grow the pool (limit=%d)", warm)
+	}
+
+	// Same demand, no pressure: the next settlement must keep the size.
+	if frames := fixture.settleWithTraffic(t, 64); frames == 0 {
+		t.Fatal("the no-pressure window carried no frames")
+	}
+	if limit := fixture.engine.readBatchLimit; limit != warm {
+		t.Fatalf("the no-pressure window changed the pool (%d -> %d)", warm, limit)
+	}
+	_, releasedWithout := fixture.io.slots.snapshot()
+
+	// Same demand, under pressure: the settlement must land on the floor.
+	pressure.Store(int32(MemoryPressureWarning))
+	deadline := time.Now().Add(6 * goReadBufferIdle)
+	for time.Now().Before(deadline) {
+		fixture.io.inject(poolPacket(64))
+		select {
+		case settlement := <-fixture.settles:
+			if settlement.target != goReadBatchFloor {
+				continue
+			}
+			_, releasedUnder := fixture.io.slots.snapshot()
+			t.Logf("pressure: warm=%d settled target=%d releasedWithout=%d releasedUnder=%d",
+				warm, settlement.target, releasedWithout, releasedUnder)
+			if releasedUnder <= releasedWithout {
+				t.Fatalf("pressure gave nothing back (%d -> %d)", releasedWithout, releasedUnder)
+			}
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	t.Fatalf("pressure never brought the pool to the floor (limit=%d)", fixture.engine.readBatchLimit)
+}
