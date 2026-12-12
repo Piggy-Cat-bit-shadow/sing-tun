@@ -37,14 +37,20 @@ func isBackground(frame []byte) bool {
 // that follows ever gives them back. The counters live in goReadSlots, so the same test runs against the old policy
 // and the new one and its numbers are directly comparable.
 func TestTheReadPoolHeldAfterABurstThenATrickle(t *testing.T) {
-	config := kernelStackConfig{mtu: 1500}
-	fixture := newKernelStackFixture(t, config)
-	native, ok := fixture.device.(*NativeTun)
-	if !ok {
-		t.Fatal("the fixture did not open a native device")
+	var native *NativeTun
+	config := kernelStackConfig{mtu: 1500, afterDevice: func(device Tun) {
+		var ok bool
+		native, ok = device.(*NativeTun)
+		if !ok {
+			t.Fatal("the fixture did not open a native device")
+		}
+		native.readFilter = isBackground
+		native.readInjection = make(chan []byte, 1024)
+	}}
+	_ = newKernelStackFixture(t, config)
+	if native == nil {
+		t.Fatal("the device seams were not installed")
 	}
-	native.readFilter = isBackground
-	native.readInjection = make(chan []byte, 1024)
 
 	materializedBefore := goReadSlotMaterialized.Load()
 	releasedBefore := goReadSlotReleased.Load()
@@ -61,14 +67,19 @@ func TestTheReadPoolHeldAfterABurstThenATrickle(t *testing.T) {
 	materializedAfterBurst := goReadSlotMaterialized.Load() - materializedBefore
 	releasedAfterBurst := goReadSlotReleased.Load() - releasedBefore
 
-	// Then a trickle for four windows: one frame every 250 ms, which is what a chatty host looks like.
+	// Then a trickle for four windows: one frame every 250 ms, which is what a chatty host looks like. The sample is
+	// taken WHILE the trickle is still running, so a release here cannot be the tail silence after it: the frames have
+	// to keep arriving for the counter to move under traffic.
+	releasedDuringTrickle := int64(0)
 	trickleEnd := time.Now().Add(4 * goReadBufferIdle)
 	for time.Now().Before(trickleEnd) {
 		native.injectFrame(backgroundFrame(64))
 		time.Sleep(250 * time.Millisecond)
+		if delta := goReadSlotReleased.Load() - releasedBefore; delta > releasedDuringTrickle {
+			releasedDuringTrickle = delta
+		}
 	}
-	time.Sleep(goReadBufferIdle)
-	releasedAfterTrickle := goReadSlotReleased.Load() - releasedBefore
+	releasedAfterTrickle := releasedDuringTrickle
 
 	t.Logf("RESULT materializedAfterBurst=%d releasesAfterBurst=%d releasesAfterTrickle=%d",
 		materializedAfterBurst, releasedAfterBurst, releasedAfterTrickle)

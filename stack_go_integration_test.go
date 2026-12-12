@@ -44,6 +44,9 @@ type kernelStackConfig struct {
 	// put on the wire.
 	memoryOutboundFrame func([]byte)
 	noHandler bool
+	// afterDevice runs once the platform device exists and before it starts. A test that drives the device's inbound
+	// ring (the read-pool cases) installs its seams here, so the first window is measured with them in place.
+	afterDevice func(Tun)
 	// memoryPressure is what the stack reports as the system's pressure. Tests that check a pressure-driven release
 	// set it; otherwise the stack sees none.
 	memoryPressure func() MemoryPressure
@@ -122,6 +125,9 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		t.Fatal(err)
 	}
 	fixture.device = device
+	if config.afterDevice != nil {
+		config.afterDevice(device)
+	}
 	t.Cleanup(func() { device.Close() })
 	configureKernelInterface(t, device, fixture.options)
 	if config.configure != nil {

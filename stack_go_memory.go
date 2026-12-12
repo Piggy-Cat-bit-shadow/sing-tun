@@ -95,15 +95,26 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 }
 
 func (s *goReadSlots) sleep() {
-	goReadSlotReleased.Add(1)
 	if !goArenaEnabled() {
+		released := 0
+		for _, buffer := range s.buffers {
+			if buffer != nil {
+				released++
+			}
+		}
+		if released > 0 {
+			goReadSlotReleased.Add(int64(released))
+		}
 		buf.ReleaseMulti(s.buffers)
 		clear(s.buffers)
 		return
 	}
 	if s.woken == 0 {
+		// Nothing was materialised in this window, so this call gives nothing back and must not be counted: a
+		// release that released nothing is not evidence of reclaim.
 		return
 	}
+	goReadSlotReleased.Add(int64(s.woken))
 	end := min((s.woken*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionPark(s.region[:end])
 	s.woken = 0
