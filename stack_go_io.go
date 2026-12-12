@@ -58,12 +58,29 @@ type goNoDeadlineArm struct{}
 
 func (goNoDeadlineArm) armWaitDeadline(goWaitDeadline) {}
 
+// waitDeadline is the wait that must not act on device readiness.
+//
+// It exists for one caller: the engine's recoverable-read backoff. The frame whose read failed is
+// still queued, so the device reports itself readable for the whole backoff, and a wait that
+// returned on readiness would turn the backoff into a busy loop. The memory device can express this
+// exactly, because its deadline event is a channel. The fd pollers cannot: they are level-triggered
+// on the tun descriptor and return immediately while it has data, so they spend the backoff asleep,
+// which is the shape those platforms had before this change.
+func (goNoDeadlineArm) waitDeadline(timeout time.Duration) error {
+	if timeout > 0 {
+		time.Sleep(timeout)
+	}
+	return nil
+}
+
 type goPlatformIO interface {
 	start() error
 	// armWaitDeadline publishes the instant a following wait on this IO must return at. A wait with
 	// a positive timeout is only guaranteed to return at that instant when it is preceded by this
 	// call: the memory device's wait blocks on events, and the event for a deadline is this one.
 	armWaitDeadline(deadline goWaitDeadline)
+	// waitDeadline blocks until the published instant expires without acting on device readiness.
+	waitDeadline(timeout time.Duration) error
 	wait(timeout time.Duration, events []goSocketEvent) (tunReadable bool, count int, err error)
 	registerSocket(socket *goSocket, token uint32, interest uint8) error
 	updateSocket(socket *goSocket, interest uint8) error

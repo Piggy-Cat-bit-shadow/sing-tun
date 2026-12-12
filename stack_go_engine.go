@@ -173,6 +173,9 @@ type goEngine struct {
 	dispatchTickNode     goWheelNode
 	reapTickNode         goWheelNode
 	reapRetryDelay       time.Duration
+	readRetryNode        goWheelNode
+	readRetryDue         bool
+	readRetryScheduled   bool
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
 	udpNat               *UDPNat
@@ -273,6 +276,12 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 	engine.delayedAckTickNode.expire = func(now int64) { engine.drainAckList(now, false) }
 	engine.reassemblyTickNode.expire = engine.expireReassemblyTick
 	engine.dispatchTickNode.expire = func(int64) { engine.dispatchStage.Flush() }
+	// The read retry is a wheel node, not a sleep: the engine goroutine runs every timer and every
+	// socket event this stack has, so spending the backoff inside it stops all of them.
+	engine.readRetryNode.expire = func(int64) {
+		engine.readRetryScheduled = false
+		engine.readRetryDue = true
+	}
 	engine.reapTickNode.expire = func(int64) {
 		if goDyingReapWake != nil {
 			goDyingReapWake()
@@ -319,7 +328,14 @@ func (e *goEngine) run() {
 		e.resetBurst = 0
 		e.inlineTransmitBudget = goEngineInlineBurst
 		e.platformIO.flush()
-		if tunReadable || e.tunPending {
+		retryAttempt := e.readRetryDue
+		if retryAttempt {
+			e.readRetryDue = false
+		}
+		// While a retry is scheduled the read is not attempted, however readable the device looks:
+		// the frame that failed is still queued, and re-reading it before the backoff expires is
+		// exactly what the sleep this replaced used to prevent.
+		if retryAttempt || (!e.readRetryScheduled && (tunReadable || e.tunPending)) {
 			err = e.processBurst()
 			if err != nil {
 				if e.stack.closed.Load() {
@@ -332,7 +348,7 @@ func (e *goEngine) run() {
 				// because IsRecoverableReadError is false for it.
 				if IsRecoverableReadError(err) {
 					e.stack.logger.Debug(E.Cause(err, "go: engine read"))
-					readRetry.Wait()
+					e.scheduleReadRetry(readRetry.NextDelay())
 				} else if E.IsClosedOrCanceled(err) {
 					return
 				} else {
@@ -469,8 +485,24 @@ func (e *goEngine) park() (bool, int, error) {
 	if scheduled {
 		timeout = max(time.Duration(deadline-e.coarseTime.Load()), 0)
 	}
-	if e.tunPending {
+	if e.tunPending || e.readRetryDue {
 		timeout = 0
+	}
+	if e.readRetryScheduled {
+		// A recoverable read error is backing off, and the inbound ring still holds the frame whose
+		// read failed - so the device reports itself readable for the whole backoff. Readiness must
+		// not shortcut the delay, or the retry rate becomes the loop rate. The wheel already holds
+		// the retry instant, so `timeout` is the backoff that is left, and waitDeadline is the one
+		// wait that does not act on readiness.
+		if timeout == goWaitIndefinite || timeout <= 0 {
+			timeout = time.Millisecond
+		}
+		waitFor := e.waitDeadline(timeout)
+		e.platformIO.armWaitDeadline(waitFor)
+		err := e.platformIO.waitDeadline(waitFor.after)
+		e.engineState.Store(goEngineRunning)
+		e.refreshCoarseTime()
+		return false, 0, err
 	}
 	tunReadable, eventCount, err := e.platformIO.wait(0, e.socketEvents)
 	e.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)
@@ -486,6 +518,21 @@ func (e *goEngine) park() (bool, int, error) {
 	e.engineState.Store(goEngineRunning)
 	e.refreshCoarseTime()
 	return tunReadable, eventCount, err
+}
+
+// scheduleReadRetry puts the next read attempt on the engine wheel instead of spending the backoff
+// inside the engine goroutine.
+//
+// The delay is the same one ReadRetry.Wait used to sleep, so the retry rate does not change. What
+// changes is who owns the wait: this goroutine runs every timer and every socket event the stack
+// has, so a sleep here stops the wheel, delays Close until the sleep ends and makes a transient
+// ENOBUFS look like a stalled tunnel. Rescheduling keeps the engine parked and lets everything else
+// run; park() returns without waiting while a retry is due, so the attempt happens on the next
+// iteration.
+func (e *goEngine) scheduleReadRetry(delay time.Duration) {
+	e.readRetryDue = false
+	e.readRetryScheduled = true
+	e.wheel.schedule(&e.readRetryNode, e.refreshCoarseTime()+int64(delay))
 }
 
 // waitDeadline names the instant the second wait must return at, and how far away it is.

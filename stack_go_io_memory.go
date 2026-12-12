@@ -77,6 +77,23 @@ func (o *goMemoryIO) start() error {
 	return nil
 }
 
+// waitDeadline blocks until the published instant expires and does not act on readiness. The
+// inbound ring is readable for the whole read-retry backoff, so the token a queued frame leaves
+// behind is drained first: it belongs to the frame the engine is not allowed to read yet.
+func (o *goMemoryIO) waitDeadline(timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	o.tun.engineWake.drain()
+	select {
+	case <-o.tun.engineWake:
+	case <-o.tun.closeSignal:
+	case <-o.timer.C:
+		o.armedUntil = goWaitDeadlineNone
+	}
+	return nil
+}
+
 // nowNanos names an instant on the clock the device's deadlines are measured from.
 func (o *goMemoryIO) nowNanos() int64 {
 	return int64(time.Since(o.base))
