@@ -171,23 +171,29 @@ func TestParkDoesNotBlockWhenASettlementIsDue(t *testing.T) {
 	engine := newSynchronousEngine(t, nil)
 	io := engine.platformIO.(*controlledIO)
 
+	// Nothing is pending at entry: the settlement comes due inside this very park(), through waitDeadline. That is the
+	// path R61 reproduced - the earlier version of this case pre-armed the flag and so never covered it.
 	engine.readWindowStart = 1
 	engine.readWindowFrames = 64
 	engine.readBuffersHeld = true
 	engine.idleSince = 1
 	engine.coarseTime.Store(int64(goReadBufferIdle) * 4)
-
-	engine.waitDeadline(0)
-	if !engine.readWindowSettlePending {
-		t.Fatal("the idle path did not mark the window for settlement")
+	if engine.readWindowSettlePending {
+		t.Fatal("the case must start with nothing pending")
 	}
 
-	// No wheel event is due and no frame is queued: the only reason NOT to block is the pending settlement.
+	// No wheel event is due and no frame is queued, so park() reaches the blocking branch and calls waitDeadline there.
 	if _, scheduled := engine.wheel.nextDeadline(); scheduled {
 		t.Fatal("the fixture scheduled a wheel event; the case needs an empty wheel")
 	}
 	engine.park()
+	if !engine.readWindowSettlePending {
+		t.Fatal("park() did not end with the window marked for settlement")
+	}
 	if got := io.lastTimeout.Load(); got != 0 {
 		t.Fatalf("park asked the platform to wait %d ns with a settlement due; it must not block", got)
+	}
+	if engine.readBatchLimit != goReadBatch {
+		t.Fatalf("the settlement was not applied (%d)", engine.readBatchLimit)
 	}
 }

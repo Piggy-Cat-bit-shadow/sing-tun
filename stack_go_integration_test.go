@@ -116,10 +116,13 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		fixture.dialer.Timeout = 3 * time.Second
 	}
 	if runtime.GOOS == "darwin" {
-		// The adapter name carries the process id: adapters persist after the process that created them, so a name
-		// that only counts within this process collides with a previous run's adapter ("Cannot create a file when
-		// that file already exists") and the fixture then measures whatever the old adapter still holds.
-		fixture.options.Name = fmt.Sprintf("dshtun%d-%d", os.Getpid(), 200+index)
+		fixture.options.Name = fmt.Sprintf("utun%d", 200+index)
+	}
+	if runtime.GOOS == "windows" {
+		// Wintun adapters persist after the process that created them, and a name that only counts within this process
+		// collides with a previous run's adapter ("Cannot create a file when that file already exists") - the fixture
+		// would then measure whatever the old adapter still held. The process id makes the name unique per run.
+		fixture.options.Name = fmt.Sprintf("dshtun%d-%d", os.Getpid(), index)
 	}
 	if config.prepare != nil {
 		config.prepare(t, &fixture.options)

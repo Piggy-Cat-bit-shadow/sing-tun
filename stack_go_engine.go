@@ -567,6 +567,11 @@ func (e *goEngine) park() (bool, int, error) {
 	e.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)
 	if timeout != 0 && !tunReadable && eventCount == 0 && len(e.transmitWritable) == 0 && err == nil && e.controlStack.head.Load() == nil {
 		waitFor := e.waitDeadline(timeout)
+		if e.readWindowSettlePending {
+			// waitDeadline may have marked a settlement due during this very call; blocking now would wait for I/O that
+			// may never come while the due window sits unsettled.
+			return false, 0, nil
+		}
 		e.platformIO.armWaitDeadline(waitFor)
 		tunReadable, eventCount, err = e.platformIO.wait(waitFor.after, e.socketEvents)
 	}

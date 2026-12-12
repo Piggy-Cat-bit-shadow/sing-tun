@@ -78,6 +78,8 @@ func (s *goReadSlots) wake(count int) {
 	if count <= s.woken {
 		return
 	}
+	// Waking re-enables slots the sleep parked, so the live-slot gauge has to go back up by exactly that many.
+	goReadSlotHeld.Add(int64(count - s.woken))
 	start := s.woken * s.stride &^ (goPageSize - 1)
 	end := min((count*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionReuse(s.region[start:end])
@@ -98,7 +100,10 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 		buffer = buf.NewSize(s.stride)
 	}
 	goReadSlotMaterialized.Add(1)
-	goReadSlotHeld.Add(1)
+	if !goArenaEnabled() {
+		// The arena's slots are counted by wake/sleep as a region; counting them again here would double the gauge.
+		goReadSlotHeld.Add(1)
+	}
 	s.materialized.Add(1)
 	s.buffers[index] = buffer
 	return buffer
@@ -142,10 +147,23 @@ func (s *goReadSlots) snapshot() (materialized int64, released int64) {
 func (s *goReadSlots) release() {
 	if goArenaEnabled() {
 		if s.region != nil {
+			// The region goes away entirely, so every slot it was counting stops being live.
+			if s.woken > 0 {
+				goReadSlotHeld.Add(-int64(s.woken))
+			}
 			goRegionUnmap(s.region)
 			s.region = nil
 		}
 	} else {
+		live := 0
+		for _, buffer := range s.buffers {
+			if buffer != nil {
+				live++
+			}
+		}
+		if live > 0 {
+			goReadSlotHeld.Add(-int64(live))
+		}
 		buf.ReleaseMulti(s.buffers)
 	}
 	s.buffers = nil
