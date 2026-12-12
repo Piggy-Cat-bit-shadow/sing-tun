@@ -193,6 +193,16 @@ func TestParkDoesNotBlockWhenASettlementIsDue(t *testing.T) {
 	if got := io.lastTimeout.Load(); got != 0 {
 		t.Fatalf("park asked the platform to wait %d ns with a settlement due; it must not block", got)
 	}
+	// The skipped wait must not skip the tail either: park publishes the engine as running again and refreshes its
+	// clock on every return, or the stack looks parked while its goroutine is live.
+	if state := engine.engineState.Load(); state != goEngineRunning {
+		t.Fatalf("park left the engine in state %d, want running", state)
+	}
+	// And the settlement the flag announced must consume it.
+	engine.settleReadWindowIfDue()
+	if engine.readWindowSettlePending {
+		t.Fatal("the settlement did not consume the pending flag")
+	}
 	if engine.readBatchLimit != goReadBatch {
 		t.Fatalf("the settlement was not applied (%d)", engine.readBatchLimit)
 	}
