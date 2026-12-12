@@ -68,11 +68,14 @@ func (goNoDeadlineArm) setDeviceReadEnabled(bool) error { return nil }
 // exactly, because its deadline event is a channel. The fd pollers cannot: they are level-triggered
 // on the tun descriptor and return immediately while it has data, so they spend the backoff asleep,
 // which is the shape those platforms had before this change.
-func (goNoDeadlineArm) waitDeadline(timeout time.Duration) error {
+// waitDeadline here is the fallback for an IO that does not override it: it spends the delay asleep and
+// collects no socket events. Every shipped backend overrides it; the fallback exists so a new platform
+// still compiles and is honest about what it does not serve.
+func (goNoDeadlineArm) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
 	if timeout > 0 {
 		time.Sleep(timeout)
 	}
-	return nil
+	return 0, nil
 }
 
 type goPlatformIO interface {
@@ -81,8 +84,10 @@ type goPlatformIO interface {
 	// a positive timeout is only guaranteed to return at that instant when it is preceded by this
 	// call: the memory device's wait blocks on events, and the event for a deadline is this one.
 	armWaitDeadline(deadline goWaitDeadline)
-	// waitDeadline blocks until the published instant expires without acting on device readiness.
-	waitDeadline(timeout time.Duration) error
+	// waitDeadline blocks until the published instant expires without acting on device readiness. It
+	// still serves the ordinary socket events - a backoff that starved them would be the same defect
+	// it exists to fix - so it fills `events` and reports how many it collected.
+	waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error)
 	// setDeviceReadEnabled turns the device's read interest in the poller on or off. It exists so the
 	// engine's read-retry backoff does not need to leave the device readable: a readable descriptor
 	// would wake the engine immediately after every backoff step, which is the busy loop the sleep

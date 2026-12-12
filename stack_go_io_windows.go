@@ -124,9 +124,25 @@ func (o *goWindowsIO) bridgeReadWait() {
 func (o *goWindowsIO) setDeviceReadEnabled(bool) error { return nil }
 
 // waitDeadline waits for the backoff while still serving the IOCP completions that carry socket events.
-func (o *goWindowsIO) waitDeadline(timeout time.Duration) error {
-	_, _, err := o.wait(timeout, nil)
-	return err
+func (o *goWindowsIO) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
+	// This IO cannot take the device out of a poll set, so its wait reports a readable ring at once and
+	// returns. Returning that to the engine would give it a zero timeout and turn the backoff into a
+	// spin, so the deadline is waited out here - bounded to a millisecond slice so the wait still
+	// yields to the socket completions it is meant to serve.
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, nil
+		}
+		_, eventCount, err := o.wait(min(remaining, time.Millisecond), events)
+		if err != nil {
+			return 0, err
+		}
+		if eventCount > 0 {
+			return eventCount, nil
+		}
+	}
 }
 
 func (o *goWindowsIO) armReadWait() (bool, error) {

@@ -152,9 +152,9 @@ func (o *goLinuxIO) setDeviceReadEnabled(enabled bool) error {
 // waitDeadline polls the sockets for the backoff's duration. The device descriptor is out of the poll
 // set while a retry is pending, so this cannot return on device readiness; a socket event or the
 // deadline is what ends it.
-func (o *goLinuxIO) waitDeadline(timeout time.Duration) error {
-	_, _, err := o.wait(timeout, nil)
-	return err
+func (o *goLinuxIO) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
+	_, eventCount, err := o.wait(timeout, events)
+	return eventCount, err
 }
 
 func (o *goLinuxIO) probeTransmitOffload() error {

@@ -515,10 +515,10 @@ func (e *goEngine) park() (bool, int, error) {
 		}
 		waitFor := e.waitDeadline(timeout)
 		e.platformIO.armWaitDeadline(waitFor)
-		err := e.platformIO.waitDeadline(waitFor.after)
+		eventCount, err := e.platformIO.waitDeadline(waitFor.after, e.socketEvents)
 		e.engineState.Store(goEngineRunning)
 		e.refreshCoarseTime()
-		return false, 0, err
+		return false, eventCount, err
 	}
 	tunReadable, eventCount, err := e.platformIO.wait(0, e.socketEvents)
 	e.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)

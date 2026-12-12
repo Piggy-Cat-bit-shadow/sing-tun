@@ -83,9 +83,9 @@ func (o *goMemoryIO) start() error {
 // control message or a close, and draining it would hold that wake back for the rest of the backoff.
 // A pending token therefore returns the wait immediately and the caller re-decides, which is the
 // same shape every other wake in the engine has.
-func (o *goMemoryIO) waitDeadline(timeout time.Duration) error {
+func (o *goMemoryIO) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
 	if timeout <= 0 {
-		return nil
+		return 0, nil
 	}
 	select {
 	case <-o.tun.engineWake:
@@ -93,7 +93,9 @@ func (o *goMemoryIO) waitDeadline(timeout time.Duration) error {
 	case <-o.timer.C:
 		o.armedUntil = goWaitDeadlineNone
 	}
-	return nil
+	// The memory device registers no sockets (supportsSockets is false), so there are no ordinary events
+	// to hand back; the count is 0 by construction rather than by omission.
+	return 0, nil
 }
 
 // setDeviceReadEnabled is a no-op here: the memory device's readiness is a shared ring, not a poll

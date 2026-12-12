@@ -301,7 +301,7 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 				}
 				headroom = int(t.inboundHeadroom.Load())
 				rearSpace = int(t.inboundRearSpace.Load())
-				frameBytes = int64(headroom + len(packet) + rearSpace)
+				frameBytes = int64(t.capabilities.DeviceHeader + headroom + len(packet) + rearSpace)
 				if frameBytes > t.maxQueuedBytes {
 					// No release can ever fit this frame: parking would wait forever.
 					t.inboundAccess.Unlock()
@@ -327,7 +327,7 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 			}
 			headroom = int(t.inboundHeadroom.Load())
 			rearSpace = int(t.inboundRearSpace.Load())
-			frameBytes = int64(headroom + len(packet) + rearSpace)
+			frameBytes = int64(t.capabilities.DeviceHeader + headroom + len(packet) + rearSpace)
 			if packetWriteHook != nil {
 				packetWriteHook()
 			}

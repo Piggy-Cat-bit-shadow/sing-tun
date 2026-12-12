@@ -285,9 +285,9 @@ func (o *goDarwinIO) setDeviceReadEnabled(enabled bool) error {
 
 // waitDeadline polls the sockets for the backoff's duration. The device filter is disabled while a
 // retry is pending, so this cannot return on device readiness.
-func (o *goDarwinIO) waitDeadline(timeout time.Duration) error {
-	_, _, err := o.wait(timeout, nil)
-	return err
+func (o *goDarwinIO) waitDeadline(timeout time.Duration, events []goSocketEvent) (int, error) {
+	_, eventCount, err := o.wait(timeout, events)
+	return eventCount, err
 }
 
 func (o *goDarwinIO) registerSocket(socket *goSocket, token uint32, interest uint8) error {
