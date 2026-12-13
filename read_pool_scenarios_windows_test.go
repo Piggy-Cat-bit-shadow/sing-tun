@@ -1,4 +1,4 @@
-//go:build windows && readpool_scenarios
+//go:build windows
 
 package tun
 
@@ -7,50 +7,76 @@ import (
 	"time"
 )
 
-// These phases are correct in isolation and each one passed on its own, but they are not yet order-independent: a
-// fixture that attaches to a Wintun adapter another fixture is still draining measures the other fixture's frames.
-// They are built only with the readpool_scenarios tag until each test owns its adapter identity, so a green default
-// run does not claim them and a red one is not caused by them.
+// The read pool must follow what the traffic actually needs, not what the device happens to report.
 //
-// Run with: go test -tags readpool_scenarios -run ReadPool .
+// The phases are the ones the requirement names: fully idle, a low-rate background trickle, recovery after the
+// shrink, and growth back for a burst. Each asserts on the pool the engine keeps through the settlement hook, and
+// for the idle case that it is released at all. Recovery proves the next real packet is still read and forwarded -
+// a smaller pool that broke the tunnel would not be a fix.
+//
+// The host's own chatter is filtered at the device seam so the phases are deterministic. The seam is installed in
+// afterDevice, before the device and the engine start: installing it afterwards (as the first version did) leaves the
+// first window measured without it. Every observation goes through goReadWindowSettleHook, so no test reads an engine
+// field the engine goroutine writes.
+
+// TestTheReadPoolIsReleasedWhenTheDeviceCarriesNothing is the fully idle case: the host keeps emitting frames the
+// stack never asked for, and the pool must still be released. One injected frame guarantees a measured window even
+// on a quiet host; the settlement that brings the pool to the floor is the observable, and the slot counters must
+// show that a release actually happened.
+func TestTheReadPoolIsReleasedWhenTheDeviceCarriesNothing(t *testing.T) {
+	_, seam, probe := newPoolFixture(t)
+	probe.drain()
+	materializedBefore := goReadSlotMaterialized.Load()
+	releasedBefore := goReadSlotReleased.Load()
+	if !seam.inject(backgroundFrame(64)) {
+		t.Fatal("the fixture did not accept an injected frame")
+	}
+	settlement := probe.waitSettle(t, "a settlement at the floor", func(settlement goReadWindowSettlement) bool {
+		return settlement.target == goReadBatchFloor
+	})
+	materialized := goReadSlotMaterialized.Load()
+	released := goReadSlotReleased.Load()
+	t.Logf("idle: frames=%d target=%d dropped host frames=%d injected=%d materialized=%d->%d released=%d->%d",
+		settlement.frames, settlement.target, seam.dropped.Load(), seam.injected.Load(),
+		materializedBefore, materialized, releasedBefore, released)
+	if released == releasedBefore {
+		t.Fatalf("the pool was not released when the window came back empty: released stayed at %d (target %d)", released, settlement.target)
+	}
+}
 
 // TestTheReadPoolDoesNotStayLargeUnderALowRateTrickle is the defect: unrelated traffic at a trickle must not keep a
 // burst's worth of slots resident, and the tunnel must still carry a real packet afterwards.
 func TestTheReadPoolDoesNotStayLargeUnderALowRateTrickle(t *testing.T) {
-	fixture, native := newPoolFixture(t)
-	engine := engineOf(fixture)
+	fixture, seam, probe := newPoolFixture(t)
+	probe.drain()
 
 	// A burst first, so the pool grows to the batch capacity: four windows' worth of frames delivered as fast as
 	// the device accepts them.
-	native.readInjection = make(chan []byte, 1024)
 	burstEnd := time.Now().Add(4 * goReadBufferIdle)
 	injected := 0
 	for time.Now().Before(burstEnd) {
 		for range 16 {
-			if native.injectFrame(backgroundFrame(64)) {
+			if seam.inject(backgroundFrame(64)) {
 				injected++
 			}
 		}
 		time.Sleep(time.Millisecond)
 	}
-	burst := waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit >= goReadBatch/2 })
-	t.Logf("after the burst: injected=%d limit=%d held=%v", injected, engine.readBatchLimit, engine.readBuffersHeld)
-	if !burst {
-		t.Fatalf("the burst did not grow the pool: limit=%d", engine.readBatchLimit)
-	}
+	burst := probe.waitSettle(t, "the burst grows the pool", func(settlement goReadWindowSettlement) bool {
+		return settlement.target >= goReadBatch/2
+	})
+	t.Logf("after the burst: injected=%d frames=%d target=%d dropped-host=%d", injected, burst.frames, burst.target, seam.dropped.Load())
 
 	// Now a trickle: one frame every 100 ms, which is what a chatty host looks like.
 	trickleEnd := time.Now().Add(8 * goReadBufferIdle)
 	for time.Now().Before(trickleEnd) {
-		native.injectFrame(backgroundFrame(64))
+		seam.inject(backgroundFrame(64))
 		time.Sleep(100 * time.Millisecond)
 	}
-
-	shrunk := waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit <= goReadBatchFloor*2 })
-	t.Logf("after the trickle: held=%v limit=%d windowFrames=%d", engine.readBuffersHeld, engine.readBatchLimit, engine.readWindowFrames)
-	if !shrunk {
-		t.Fatalf("the pool stayed at %d slots under a one-frame trickle", engine.readBatchLimit)
-	}
+	shrunk := probe.waitSettle(t, "the trickle shrinks the pool", func(settlement goReadWindowSettlement) bool {
+		return settlement.target <= goReadBatchFloor*2
+	})
+	t.Logf("after the trickle: frames=%d target=%d", shrunk.frames, shrunk.target)
 
 	// Recovery: a real packet must still be read and forwarded after the shrink.
 	client, conn, _ := fixture.packetPair(t, false)
@@ -66,56 +92,57 @@ func TestTheReadPoolDoesNotStayLargeUnderALowRateTrickle(t *testing.T) {
 	if string(buffer.Bytes()) != string(payload) {
 		t.Fatalf("the recovered read carried %q, want %q", buffer.Bytes(), payload)
 	}
-	t.Logf("recovery: the flow carried %q after the pool shrank to %d slots", buffer.Bytes(), engine.readBatchLimit)
+	t.Logf("recovery: the flow carried %q after the pool shrank to %d slots", buffer.Bytes(), shrunk.target)
 }
 
 // TestTheReadPoolGrowsBackForABurst proves the shrink is not a ratchet.
 func TestTheReadPoolGrowsBackForABurst(t *testing.T) {
-	fixture, native := newPoolFixture(t)
-	engine := engineOf(fixture)
-	if !waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit == goReadBatchFloor }) {
-		t.Fatalf("the pool did not settle before the burst (limit=%d)", engine.readBatchLimit)
-	}
-	before := engine.readBatchLimit
+	_, seam, probe := newPoolFixture(t)
+	probe.drain()
+	settled := probe.waitSettle(t, "the pool settles at the floor before the burst", func(settlement goReadWindowSettlement) bool {
+		return settlement.target == goReadBatchFloor
+	})
+	before := settled.target
 
-	native.readInjection = make(chan []byte, 1024)
 	burstEnd := time.Now().Add(2 * goReadBufferIdle)
 	for time.Now().Before(burstEnd) {
 		for range 16 {
-			native.injectFrame(backgroundFrame(128))
+			seam.inject(backgroundFrame(128))
 		}
 		time.Sleep(time.Millisecond)
 	}
-	grown := waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit > before })
-	t.Logf("limit before=%d after=%d", before, engine.readBatchLimit)
-	if !grown {
-		t.Fatalf("the pool did not grow back for a burst (limit stayed %d)", engine.readBatchLimit)
-	}
+	grown := probe.waitSettle(t, "the burst grows the pool back", func(settlement goReadWindowSettlement) bool {
+		return settlement.target > before
+	})
+	t.Logf("limit before=%d after=%d frames=%d", before, grown.target, grown.frames)
 }
 
 // TestTheReadPoolTracksIntermittentTraffic is the alternating case: a burst, then quiet, then a burst again. The pool
 // must follow each window rather than settle at the largest one it ever saw.
 func TestTheReadPoolTracksIntermittentTraffic(t *testing.T) {
-	fixture, native := newPoolFixture(t)
-	engine := engineOf(fixture)
-	native.readInjection = make(chan []byte, 1024)
+	fixture, seam, probe := newPoolFixture(t)
+	probe.drain()
 
-	sizes := make([]int, 0, 4)
+	var sizes []int
 	for round := range 2 {
 		burstEnd := time.Now().Add(2 * goReadBufferIdle)
 		for time.Now().Before(burstEnd) {
 			for range 16 {
-				native.injectFrame(backgroundFrame(96))
+				seam.inject(backgroundFrame(96))
 			}
 			time.Sleep(time.Millisecond)
 		}
-		waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit > goReadBatchFloor })
-		sizes = append(sizes, engine.readBatchLimit)
+		grown := probe.waitSettle(t, "the burst grows the pool", func(settlement goReadWindowSettlement) bool {
+			return settlement.target > goReadBatchFloor
+		})
+		sizes = append(sizes, grown.target)
 
 		quietEnd := time.Now().Add(3 * goReadBufferIdle)
 		time.Sleep(time.Until(quietEnd))
-		waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit == goReadBatchFloor })
-		sizes = append(sizes, engine.readBatchLimit)
+		shrunk := probe.waitSettle(t, "the quiet window shrinks the pool", func(settlement goReadWindowSettlement) bool {
+			return settlement.target == goReadBatchFloor
+		})
+		sizes = append(sizes, shrunk.target)
 		t.Logf("round %d: burst=%d quiet=%d", round, sizes[len(sizes)-2], sizes[len(sizes)-1])
 	}
 	if sizes[0] <= goReadBatchFloor || sizes[1] != goReadBatchFloor {
@@ -124,6 +151,7 @@ func TestTheReadPoolTracksIntermittentTraffic(t *testing.T) {
 	if sizes[2] <= goReadBatchFloor || sizes[3] != goReadBatchFloor {
 		t.Fatalf("the pool did not follow the second burst/quiet pair: %v", sizes)
 	}
+	_ = fixture
 }
 
 // TestTheReadPoolIsReleasedUnderMemoryPressureEvenWhileTrafficContinues covers the pressure path: a stack under a
@@ -131,68 +159,71 @@ func TestTheReadPoolTracksIntermittentTraffic(t *testing.T) {
 // about pressure only on the blocking wait, which a readable device never reaches.
 func TestTheReadPoolIsReleasedUnderMemoryPressureEvenWhileTrafficContinues(t *testing.T) {
 	pressure := MemoryPressureNone
-	config := kernelStackConfig{mtu: 1500, memoryPressure: func() MemoryPressure { return pressure }}
-	fixture := newKernelStackFixture(t, config)
-	native, ok := fixture.device.(*NativeTun)
-	if !ok {
-		t.Fatal("the fixture did not open a native device")
-	}
-	native.readFilter = func(frame []byte) bool { return !isBackground(frame) }
-	engine := engineOf(fixture)
-	native.readInjection = make(chan []byte, 1024)
+	fixture, seam, probe := newPoolFixtureWith(t, kernelStackConfig{mtu: 1500, memoryPressure: func() MemoryPressure {
+		return pressure
+	}})
+	probe.drain()
 
 	// Grow the pool under a burst.
 	burstEnd := time.Now().Add(2 * goReadBufferIdle)
 	for time.Now().Before(burstEnd) {
 		for range 16 {
-			native.injectFrame(backgroundFrame(96))
+			seam.inject(backgroundFrame(96))
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if !waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit > goReadBatchFloor }) {
-		t.Fatalf("the burst did not grow the pool (limit=%d)", engine.readBatchLimit)
-	}
-	grown := engine.readBatchLimit
+	grown := probe.waitSettle(t, "the burst grows the pool", func(settlement goReadWindowSettlement) bool {
+		return settlement.target > goReadBatchFloor
+	})
 
 	// Now pressure, with the traffic still flowing at the same rate.
 	pressure = MemoryPressureWarning
-	released := waitForPool(t, fixture, func(engine *goEngine) bool { return engine.readBatchLimit == goReadBatchFloor })
-	t.Logf("pressure: limit %d -> %d", grown, engine.readBatchLimit)
-	if !released {
-		t.Fatalf("the pool stayed at %d under memory pressure", engine.readBatchLimit)
-	}
+	released := probe.waitSettle(t, "the pressure window releases the pool", func(settlement goReadWindowSettlement) bool {
+		return settlement.target == goReadBatchFloor
+	})
+	t.Logf("pressure: limit %d -> %d frames=%d", grown.target, released.target, released.frames)
+	_ = fixture
 }
 
-// TestTheEngineGivesThePoolBackUnderPressure is parked: at the engine level it does not observe a settlement after the
-// warm-up, so the pool stays at its warm size and the test cannot distinguish "pressure did not reclaim" from "no
-// settlement ran". The pressure path is covered natively (read_pool_scenarios_windows_test.go's native case passes:
-// 32 -> 4), and this one needs the settlement to be driven deterministically before it can be evidence.
-
-// TestTheEngineGivesThePoolBackUnderPressure keeps the pressure case at the engine level. Pressure is not a single
-// event: the pool has to come down at the next settlement, and this keeps a trickle flowing so there IS a next
-// settlement instead of relying on a timer that a quiet device may park indefinitely.
-func TestTheEngineGivesThePoolBackUnderPressure(t *testing.T) {
-	pressure := MemoryPressureNone
-	fixture := newEnginePoolFixture(t, func() MemoryPressure { return pressure })
+// TestTheReadPoolFixturesOwnTheirAdaptersAndFrames is the crosstalk check the read-pool phases were missing: two
+// fixtures in the same process must own distinct device identities, and frames injected into one must never show up
+// in the other's window. It also pins the cleanup order: the second fixture is created only after the first one's
+// adapter name was reserved as a different value, and a name is released only once its device has been closed.
+func TestTheReadPoolFixturesOwnTheirAdaptersAndFrames(t *testing.T) {
+	first, firstSeam, firstProbe := newPoolFixtureIsolated(t)
+	second, secondSeam, secondProbe := newPoolFixtureIsolated(t)
+	firstProbe.drain()
+	secondProbe.drain()
+	if first.options.Name == second.options.Name {
+		t.Fatalf("two fixtures share adapter %q", first.options.Name)
+	}
+	if firstSeam.native.adapter.LUID() == secondSeam.native.adapter.LUID() {
+		t.Fatalf("two fixtures share adapter LUID %d", firstSeam.native.adapter.LUID())
+	}
 
 	for range 512 {
-		fixture.io.inject(poolPacket(64))
+		firstSeam.inject(backgroundFrame(64))
 	}
-	_ = fixture.waitSettle(t)
-	grown := fixture.engine.readBatchLimit
-	if grown <= goReadBatchFloor {
-		t.Fatalf("the warm-up did not grow the pool (limit=%d)", grown)
+	grown := firstProbe.waitSettle(t, "the first fixture's own burst", func(settlement goReadWindowSettlement) bool {
+		return settlement.target > goReadBatchFloor
+	})
+	if injected := firstSeam.injected.Load(); int64(grown.frames) > injected {
+		t.Fatalf("the first fixture settled %d frames but only %d were injected", grown.frames, injected)
 	}
 
-	pressure = MemoryPressureWarning
-	deadline := time.Now().Add(4 * goReadBufferIdle)
-	for time.Now().Before(deadline) {
-		fixture.io.inject(poolPacket(64))
-		time.Sleep(100 * time.Millisecond)
-		if fixture.engine.readBatchLimit == goReadBatchFloor {
-			t.Logf("pressure: %d -> %d", grown, fixture.engine.readBatchLimit)
+	// The second fixture must not see any of the first one's frames. Settlements with zero frames are
+	// allowed (its device can be readable through host chatter, which its filter drops).
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case settlement := <-secondProbe.settles:
+			if settlement.frames > 0 {
+				t.Fatalf("the second fixture settled %d frames although nothing was injected into it", settlement.frames)
+			}
+		case <-deadline:
+			t.Logf("crosstalk: first adapter %s (luid %d) grew to %d, second adapter %s stayed at zero frames",
+				first.options.Name, firstSeam.native.adapter.LUID(), grown.target, second.options.Name)
 			return
 		}
 	}
-	t.Fatalf("the pool stayed at %d under memory pressure", fixture.engine.readBatchLimit)
 }

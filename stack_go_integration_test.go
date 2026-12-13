@@ -726,6 +726,8 @@ func TestGoKernelFlowControl(t *testing.T) {
 		t.Run(fmt.Sprintf("mtu=%d/gso=%v/mq=%v", config.mtu, config.gso, config.multiQueue), func(configTest *testing.T) {
 			config.socketBuffer = 128 << 10
 			config.upstreamSocketBuffer = 128 << 10
+			// The peer's window is fixed before the handshake; see kernelTestDialer.
+			config.dialer = kernelTestDialer()
 			fixture := newKernelStackFixture(configTest, config)
 			for _, ipv6 := range []bool{false, true} {
 				for _, mode := range []string{"write", "buffer", "splice"} {
@@ -765,9 +767,28 @@ func kernelBackpressure(t *testing.T, fixture *kernelStackFixture, ipv6 bool, mo
 	written := make(chan error, 2)
 	go func() { written <- kernelFlowWrite(client, upload, false, &uploadAccepted) }()
 	go func() { written <- kernelFlowWrite(server, download, mode == "buffer", &downloadAccepted) }()
-	time.Sleep(100 * time.Millisecond)
-	if uploadAccepted.Load() == int64(len(upload)) || downloadAccepted.Load() == int64(len(download)) {
-		t.Fatalf("stalled readers did not backpressure both writers: upload=%d download=%d", uploadAccepted.Load(), downloadAccepted.Load())
+	// The condition this case needs is "both writers are blocked", not "100 ms have passed". The
+	// fixed sleep assumed the peer could not absorb the payload; on Windows the host's socket
+	// buffers absorbed a 4 MiB upload before the check, and the case failed for a reason that was
+	// not a missing backpressure. Wait until neither counter has moved for three samples instead.
+	var lastUpload, lastDownload int64
+	stalled := 0
+	stallDeadline := time.Now().Add(5 * time.Second)
+	for stalled < 3 {
+		if time.Now().After(stallDeadline) {
+			t.Fatalf("the writers did not stall: upload=%d/%d download=%d/%d", uploadAccepted.Load(), len(upload), downloadAccepted.Load(), len(download))
+		}
+		time.Sleep(20 * time.Millisecond)
+		uploaded, downloaded := uploadAccepted.Load(), downloadAccepted.Load()
+		if uploaded == int64(len(upload)) || downloaded == int64(len(download)) {
+			t.Fatalf("stalled readers did not backpressure both writers: upload=%d download=%d", uploaded, downloaded)
+		}
+		if uploaded == lastUpload && downloaded == lastDownload {
+			stalled++
+		} else {
+			stalled = 0
+			lastUpload, lastDownload = uploaded, downloaded
+		}
 	}
 	read := make(chan error, 2)
 	go func() { read <- kernelFlowRead(server, upload, mode == "buffer") }()

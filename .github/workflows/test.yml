@@ -7,6 +7,9 @@ on:
       - dev
     paths-ignore:
       - '**.md'
+      # The maintenance census IS the gate's input: a row deleted here must fail
+      # TestEveryPeriodicMechanismIsRegistered, so a doc-only change cannot skip the job.
+      - '!docs/maintenance-census.md'
       - '.github/**'
       - '!.github/workflows/debug.yml'
       - '!.github/workflows/test.yml'

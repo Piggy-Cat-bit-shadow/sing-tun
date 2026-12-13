@@ -346,7 +346,10 @@ func kernelCommand(name string, args ...string) ([]byte, error) {
 }
 
 func TestGoKernelDeadline(t *testing.T) {
-	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 9000})
+	// The peer's receive window has to be small from the handshake on: a post-connect buffer setting
+	// let a Windows peer absorb the whole 8 MiB payload, so the write cases measured a completed
+	// write instead of a parked one.
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 9000, dialer: kernelTestDialer()})
 	for _, ipv6 := range []bool{false, true} {
 		for _, operation := range []string{"read", "wait_read", "write"} {
 			for _, change := range []string{"advance", "extend", "clear", "close"} {
@@ -408,20 +411,25 @@ func TestGoKernelDeadline(t *testing.T) {
 					}
 					setDeadline(original)
 					completed := make(chan kernelIOResult, 1)
+					progress := make(chan int, 1)
 					go func() {
 						if writing {
-							// Write the SAME 8 MiB, in 32 KiB chunks instead of one call. How much a single Write
-							// absorbs depends on the host's socket buffers (one 8 MiB write completed with
-							// n=8388608 on the host where this case failed), while the precondition the case needs is
-							// "the writer is blocked". Chunking makes that precondition hold without changing what the
-							// case measures: the total is still len(payload), so `extend`/`clear` still end with the
-							// writer completing the whole payload once the deadline is moved.
+							// Write the same payload in 32 KiB chunks. A single Write's absorption depends on the
+							// host's socket receive buffer, so chunking alone does not make the writer block (one
+							// 8 MiB write completed with n=8388608 on the host where this case failed). The
+							// precondition the case needs is "the writer is parked in the write wait", and
+							// parkWriter publishes exactly that in writerWaiting; the test waits for it below
+							// instead of assuming a fixed 40 ms is long enough.
 							const chunk = 32 << 10
 							var total int
 							for total < len(payload) {
 								size := min(chunk, len(payload)-total)
 								n, err := server.Write(payload[total : total+size])
 								total += n
+								select {
+								case progress <- total:
+								default:
+								}
 								if err != nil {
 									completed <- kernelIOResult{n: total, err: err}
 									return
@@ -432,10 +440,35 @@ func TestGoKernelDeadline(t *testing.T) {
 							completed <- read()
 						}
 					}()
-					select {
-					case result := <-completed:
-						test.Fatalf("I/O did not wait: %+v", result)
-					case <-time.After(40 * time.Millisecond):
+					if writing {
+						// A parked writer is the barrier this case needs: it cannot make progress, so the
+						// deadline change that follows is applied to an I/O that is really waiting. Waiting
+						// for the counter also keeps a slow-but-not-blocked writer from being mistaken for
+						// a blocked one, which is what the fixed sleep used to do.
+						parkDeadline := time.Now().Add(5 * time.Second)
+						for server.writerWaiting.Load() == 0 {
+							select {
+							case result := <-completed:
+								test.Fatalf("the writer finished before it ever parked: %+v (the case cannot measure a deadline on an I/O that is not waiting)", result)
+							default:
+							}
+							if time.Now().After(parkDeadline) {
+								accepted := 0
+								select {
+								case value := <-progress:
+									accepted = value
+								default:
+								}
+								test.Fatalf("the writer never parked (accepted %d/%d bytes): the peer absorbed the payload instead of backpressuring it", accepted, len(payload))
+							}
+							time.Sleep(time.Millisecond)
+						}
+					} else {
+						select {
+						case result := <-completed:
+							test.Fatalf("I/O did not wait: %+v", result)
+						case <-time.After(40 * time.Millisecond):
+						}
 					}
 					switch change {
 					case "advance":

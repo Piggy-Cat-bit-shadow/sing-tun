@@ -2,8 +2,10 @@ package tun
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"syscall"
 	"testing"
 
 	"github.com/sagernet/sing-tun/internal/winipcfg"
@@ -48,6 +50,26 @@ func kernelSetSocketBuffers(descriptor uintptr, size int) error {
 		windows.SetsockoptInt(windows.Handle(descriptor), windows.SOL_SOCKET, windows.SO_RCVBUF, size),
 		windows.SetsockoptInt(windows.Handle(descriptor), windows.SOL_SOCKET, windows.SO_SNDBUF, size),
 	)
+}
+
+// kernelTestDialer creates the test's peer socket with a bounded receive buffer BEFORE connect.
+//
+// Setting SO_RCVBUF after the handshake only changes the buffer; the window scale and the
+// auto-tuning that grew a 4 KiB request into a 16 MiB receive window have already been negotiated.
+// The backpressure cases need the peer's advertised window to stay bounded so a non-reading peer keeps
+// the writer parked instead of absorbing the whole payload (a 16 MiB download completed before the
+// stall check on the host where this was measured). 128 KiB is large enough that the transfer still
+// moves once the reader starts; a 4 KiB fixed window made 16 MiB take longer than the 10 s budget.
+func kernelTestDialer() net.Dialer {
+	return net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		var setErr error
+		if err := raw.Control(func(descriptor uintptr) {
+			setErr = windows.SetsockoptInt(windows.Handle(descriptor), windows.SOL_SOCKET, windows.SO_RCVBUF, 128<<10)
+		}); err != nil {
+			return err
+		}
+		return setErr
+	}}
 }
 
 func configureKernelInterface(t *testing.T, device Tun, options Options) {

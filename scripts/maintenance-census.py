@@ -10,12 +10,18 @@ loops (`scripts/ci/maintenance-loop-census.py`); this package had none, so the s
 
 What it checks
 --------------
-Every non-test `time.NewTicker` / `time.AfterFunc` / `time.NewTimer` and every read-pool release entry point in the
-package must appear in `docs/maintenance-census.md` as `path:line - what it is - how it stops`. Coordinates, not shapes:
-a moved timer is a stale row, which is exactly the drift this is meant to catch.
+Every non-test `time.NewTicker` / `time.AfterFunc` / `time.NewTimer`, every read-pool release entry point, and every
+expiry callback the package's own timer wheel arms (`X.expire = ...`) must appear in `docs/maintenance-census.md` as
+`path:line - what it is - how it stops`. Coordinates, not shapes: a moved timer is a stale row, which is exactly the
+drift this is meant to catch.
 
-It is deliberately small. It does not try to understand the code; it asks whether a human has written down what the
-mechanism is and how it ends.
+The wheel callbacks are included because the wheel is this package's own scheduler: a node whose callback loses its
+owner, or whose cancellation is dropped, is a periodic wake-up with no one accountable - and it never appears as a
+`time.*` constructor at all.
+
+The same question is asked by `go test` (TestEveryPeriodicMechanismIsRegistered), so the normal test entry
+(`make test` in .github/workflows/test.yml) enforces it without anyone remembering to run this script. This script is
+the local half and the one place both directions (unregistered and drifted) are diagnosed separately.
 
 Usage
 -----
@@ -26,6 +32,8 @@ Exit status: 0 pass, 1 unregistered or drifted entry, 2 input error.
 """
 
 import argparse
+import contextlib
+import io
 import os
 import re
 import subprocess
@@ -39,6 +47,7 @@ PATTERNS = [
     ("afterfunc", re.compile(r"time\.AfterFunc\(")),
     ("timer", re.compile(r"time\.NewTimer\(")),
     ("pool-release", re.compile(r"func \(s \*goReadSlots\) (sleep|release)\(\)")),
+    ("wheel-expiry", re.compile(r"\.expire\s*=")),
 ]
 
 ROW = re.compile(r"^\|\s*`([^`:]+):(\d+)`\s*\|")
@@ -79,6 +88,7 @@ def registered(root):
 
 
 def check(root):
+    """Return the problems, each tagged unregistered or drifted."""
     found = scan(root)
     rows = registered(root)
     problems = []
@@ -90,35 +100,73 @@ def check(root):
         if coordinate not in found:
             problems.append("drifted row %s:%d - the census names a mechanism that is no longer there"
                             % coordinate)
+    return problems
+
+
+def check_and_report(root):
+    problems = check(root)
     if problems:
         print("maintenance census does not describe this tree:", file=sys.stderr)
         for problem in problems:
             print("  " + problem, file=sys.stderr)
         return 1
-    print("maintenance census: all %d mechanism(s) are registered" % len(found))
+    print("maintenance census: all %d mechanism(s) are registered" % len(scan(root)))
     return 0
 
 
+def write_fixture(root, source, rows):
+    os.makedirs(os.path.join(root, "docs"), exist_ok=True)
+    with open(os.path.join(root, "stack.go"), "w", encoding="utf-8") as handle:
+        handle.write("package tun\n\nfunc time_now() time.Time { return time.Now() }\n" + source)
+    with open(os.path.join(root, DOC_PATH), "w", encoding="utf-8") as handle:
+        handle.write("| coordinate | what | how it stops |\n|---|---|---|\n")
+        for row in rows:
+            handle.write(row + "\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+
+
+def diagnostic(root):
+    """Run the check and return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = check_and_report(root)
+    return code, out.getvalue(), err.getvalue()
+
+
 def selftest():
-    """A fixture with one registered mechanism, one unregistered and one drifted row."""
+    """Unregistered, drifted and clean are three separate cases with their own diagnostics."""
+    cases = [
+        # name, source, rows, expected diagnostic fragment, expected code
+        ("unregistered", "func a() { _ = time.NewTicker(0) }\n", [], "unregistered ticker at stack.go:4", 1),
+        ("drift", "func a() {}\n", ["| `stack.go:99` | gone | close |"], "drifted row stack.go:99", 1),
+        ("clean", "func a() { _ = time.NewTicker(0) }\n", ["| `stack.go:4` | keepalive | close |"], None, 0),
+    ]
     with tempfile.TemporaryDirectory() as work:
-        root = work
-        os.makedirs(os.path.join(root, "docs"))
-        source = os.path.join(root, "stack.go")
-        with open(source, "w", encoding="utf-8") as handle:
-            handle.write("package tun\n\nfunc a() { _ = time.NewTicker(0) }\nfunc b() { _ = time.AfterFunc(0, nil) }\n")
-        with open(os.path.join(root, DOC_PATH), "w", encoding="utf-8") as handle:
-            handle.write("| coordinate | what | how it stops |\n|---|---|---|\n")
-            handle.write("| `stack.go:3` | keepalive | close |\n")
-            handle.write("| `stack.go:99` | gone | close |\n")
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
-        result = check(root)
-        if result != 1:
-            print("selftest: expected exit 1 (one unregistered, one drifted), got %d" % result, file=sys.stderr)
-            return 1
-        print("selftest: the gate rejects an unregistered mechanism and a drifted row")
-        return 0
+        for name, source, rows, fragment, want_code in cases:
+            root = os.path.join(work, name)
+            os.makedirs(root)
+            write_fixture(root, source, rows)
+            code, _, err = diagnostic(root)
+            if code != want_code:
+                print("selftest %s: expected exit %d, got %d\n%s" % (name, want_code, code, err), file=sys.stderr)
+                return 1
+            if fragment is None:
+                if err:
+                    print("selftest %s: expected no diagnostics, got:\n%s" % (name, err), file=sys.stderr)
+                    return 1
+                continue
+            if fragment not in err:
+                print("selftest %s: expected diagnostic %r, got:\n%s" % (name, fragment, err), file=sys.stderr)
+                return 1
+            # Each case must report only its own class: an unregistered fixture has no stale row,
+            # and a drifted fixture has no unregistered construct.
+            other = "drifted" if name == "unregistered" else "unregistered"
+            if other in err:
+                print("selftest %s: diagnostic mixed %r into:\n%s" % (name, other, err), file=sys.stderr)
+                return 1
+            print("selftest %s: exit %d, diagnostic %r" % (name, code, fragment))
+    return 0
 
 
 def main():
@@ -129,7 +177,7 @@ def main():
     args = parser.parse_args()
     if args.selftest:
         sys.exit(selftest())
-    sys.exit(check(args.root))
+    sys.exit(check_and_report(args.root))
 
 
 if __name__ == "__main__":
