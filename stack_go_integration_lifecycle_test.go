@@ -359,8 +359,15 @@ func TestGoKernelDeadline(t *testing.T) {
 					if writing {
 						payload = kernelPayload(8<<20, 151)
 						setDeadline = server.SetWriteDeadline
+						// Both ends have to be small for the write to block: with only the reader's buffer reduced, the
+						// stack's send buffer absorbed the whole 8 MiB on this host (n=8388608 within 40 ms). The case's
+						// precondition is "the writer is blocked", so the capacity it writes into is part of the
+						// fixture, not an accident of the host's socket buffer defaults.
 						err := client.SetReadBuffer(4096)
 						if err != nil {
+							test.Fatal(err)
+						}
+						if err = server.SetWriteBuffer(4096); err != nil {
 							test.Fatal(err)
 						}
 					}
@@ -403,8 +410,24 @@ func TestGoKernelDeadline(t *testing.T) {
 					completed := make(chan kernelIOResult, 1)
 					go func() {
 						if writing {
-							n, err := server.Write(payload)
-							completed <- kernelIOResult{n: n, err: err}
+							// Write the SAME 8 MiB, in 32 KiB chunks instead of one call. How much a single Write
+							// absorbs depends on the host's socket buffers (one 8 MiB write completed with
+							// n=8388608 on the host where this case failed), while the precondition the case needs is
+							// "the writer is blocked". Chunking makes that precondition hold without changing what the
+							// case measures: the total is still len(payload), so `extend`/`clear` still end with the
+							// writer completing the whole payload once the deadline is moved.
+							const chunk = 32 << 10
+							var total int
+							for total < len(payload) {
+								size := min(chunk, len(payload)-total)
+								n, err := server.Write(payload[total : total+size])
+								total += n
+								if err != nil {
+									completed <- kernelIOResult{n: total, err: err}
+									return
+								}
+							}
+							completed <- kernelIOResult{n: total, err: nil}
 						} else {
 							completed <- read()
 						}
