@@ -207,3 +207,71 @@ func TestParkDoesNotBlockWhenASettlementIsDue(t *testing.T) {
 		t.Fatalf("the settlement was not applied (%d)", engine.readBatchLimit)
 	}
 }
+
+// TestPressureReturnsExactlyTheSlotsThisPoolMaterialised is A4 in the form the plan asks for: the pool is materialised
+// first, then the same demand is settled once without pressure and once with it, and the assertion reads THIS pool's
+// snapshot. It closes the gap the earlier pressure case had - a release hook proves the branch ran, not how many slots
+// the branch actually gave back.
+func TestPressureReturnsExactlyTheSlotsThisPoolMaterialised(t *testing.T) {
+	var pressure atomic.Int32
+	engine := newSynchronousEngine(t, func() MemoryPressure { return MemoryPressure(pressure.Load()) })
+	controlled, ok := engine.platformIO.(*controlledIO)
+	if !ok {
+		t.Fatal("the synchronous engine is not using the controlled IO")
+	}
+
+	settle := func(frames int) {
+		engine.readWindowStart = 1
+		engine.readWindowFrames = frames
+		engine.readBuffersHeld = true
+		engine.readWindowSettlePending = true
+		engine.settleReadWindowIfDue()
+	}
+
+	// Materialise sixteen slots of this pool, as a burst would.
+	controlled.slots.configure(goReadBatch, 1500)
+	for index := range 16 {
+		_ = controlled.slots.slot(index)
+	}
+	materialisedBefore, releasedBefore := controlled.slots.snapshot()
+	if materialisedBefore < 16 {
+		t.Fatalf("the fixture did not materialise the pool (%d)", materialisedBefore)
+	}
+
+	// Same demand, no pressure: the pool already matches it and must be left alone.
+	settle(64)
+	materialised, released := controlled.slots.snapshot()
+	if released != releasedBefore {
+		t.Fatalf("a no-pressure settlement gave back %d slots", released-releasedBefore)
+	}
+	if materialised != materialisedBefore {
+		t.Fatalf("a no-pressure settlement materialised %d more slots", materialised-materialisedBefore)
+	}
+	if engine.readBatchLimit != goReadBatch {
+		t.Fatalf("a no-pressure settlement changed the pool to %d", engine.readBatchLimit)
+	}
+
+	// Same demand under pressure: exactly the slots this pool held come back, and the pool lands on the floor.
+	pressure.Store(int32(MemoryPressureWarning))
+	settle(64)
+	_, releasedUnder := controlled.slots.snapshot()
+	if got := releasedUnder - releasedBefore; got != materialisedBefore {
+		t.Fatalf("pressure returned %d slots, want the %d this pool materialised", got, materialisedBefore)
+	}
+	if engine.readBatchLimit != goReadBatchFloor {
+		t.Fatalf("pressure left the pool at %d, want the floor %d", engine.readBatchLimit, goReadBatchFloor)
+	}
+
+	// An already-empty pool must not report a second release.
+	settle(0)
+	if _, releasedAfterEmpty := controlled.slots.snapshot(); releasedAfterEmpty != releasedUnder {
+		t.Fatalf("an empty pool reported another %d slots released", releasedAfterEmpty-releasedUnder)
+	}
+
+	// And traffic still grows the pool afterwards: the reclaim is not a ratchet.
+	pressure.Store(int32(MemoryPressureNone))
+	settle(64)
+	if engine.readBatchLimit != goReadBatch {
+		t.Fatalf("traffic after the pressure settlement left the pool at %d", engine.readBatchLimit)
+	}
+}
