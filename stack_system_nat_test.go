@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"sync"
 	"testing"
@@ -207,5 +208,76 @@ func TestTCPNatSweepDoesNotResurrectOrDoubleRelease(t *testing.T) {
 	nat.addrAccess.RUnlock()
 	if portCount != addrCount {
 		t.Fatalf("portMap has %d entries but addrMap has %d", portCount, addrCount)
+	}
+}
+
+// TestTCPNatRebuildsItsMapAfterASessionBurstExpires pins the upstream fix (SagerNet/sing-tun
+// 593170afb231): deleting every entry leaves the Go map's buckets allocated, so a NAT that once held
+// thousands of sessions kept that memory for the life of the process. The fix tracks the peak and
+// rebuilds both maps once the last session is gone and the peak crossed tcpNatShrinkThreshold.
+//
+// The observable is the map identity: with the old code the same map objects remain (emptied but
+// still holding their buckets), with the fix they are replaced. A first Lookup after the shrink has
+// to allocate into the new map, so the behaviour is checked too, not only the pointer.
+func TestTCPNatRebuildsItsMapAfterASessionBurstExpires(t *testing.T) {
+	// 300 is above the upstream threshold (tcpNatShrinkThreshold = 256). The old tree has no
+	// threshold at all, which is why the literal is used here: the test has to compile against both
+	// trees so the red run measures the missing reclaim, not a missing identifier.
+	const sessions = 300
+	nat := newTCPNatWithTimeout(t, 20*time.Millisecond)
+	destination := netip.MustParseAddrPort("93.184.216.34:443")
+	for index := range sessions {
+		source := netip.AddrPortFrom(netip.MustParseAddr("10.0.0.2"), uint16(40000+index))
+		if port := nat.Lookup(source, destination, header.TCPFlagSyn); port == 0 {
+			t.Fatalf("session %d was not given a NAT port", index)
+		}
+	}
+	nat.portAccess.RLock()
+	portMapBefore := fmt.Sprintf("%p", nat.portMap)
+	peakEntries := len(nat.portMap)
+	nat.portAccess.RUnlock()
+	nat.addrAccess.RLock()
+	addrMapBefore := fmt.Sprintf("%p", nat.addrMap)
+	nat.addrAccess.RUnlock()
+	if peakEntries != sessions {
+		t.Fatalf("the burst left %d sessions, want %d", peakEntries, sessions)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		nat.portAccess.RLock()
+		portEntries := len(nat.portMap)
+		nat.portAccess.RUnlock()
+		nat.addrAccess.RLock()
+		addrEntries := len(nat.addrMap)
+		nat.addrAccess.RUnlock()
+		if portEntries == 0 && addrEntries == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the sweep left %d sessions and %d addresses after %v", portEntries, addrEntries, 5*time.Second)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	nat.portAccess.RLock()
+	portMapAfter := fmt.Sprintf("%p", nat.portMap)
+	nat.portAccess.RUnlock()
+	nat.addrAccess.RLock()
+	addrMapAfter := fmt.Sprintf("%p", nat.addrMap)
+	nat.addrAccess.RUnlock()
+	if portMapAfter == portMapBefore || addrMapAfter == addrMapBefore {
+		t.Fatalf("the empty NAT kept its map objects (port %s -> %s, addr %s -> %s): the buckets of a %d-session burst are still resident",
+			portMapBefore, portMapAfter, addrMapBefore, addrMapAfter, sessions)
+	}
+
+	// The rebuilt map has to work: a new four-tuple gets a port, and the reverse lookup finds it.
+	source := netip.MustParseAddrPort("10.0.0.3:40000")
+	port := nat.Lookup(source, destination, header.TCPFlagSyn)
+	if port == 0 {
+		t.Fatal("the rebuilt NAT did not allocate a port for a new session")
+	}
+	if nat.LookupBack(port, header.TCPFlagAck) == nil {
+		t.Fatal("the rebuilt NAT lost the new session's reverse path")
 	}
 }
