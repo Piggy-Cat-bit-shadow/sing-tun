@@ -44,6 +44,7 @@ type ForwardWriteback interface {
 }
 
 type ForwardFrameMeta struct {
+	user           string
 	needsChecksum  bool
 	dataValid      bool
 	checksumStart  uint16
@@ -430,7 +431,12 @@ func (s *ForwardStage) hold(judgement *flowJudgement, packet []byte, parsed *for
 
 func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 	key := judgement.key
-	verdict := s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
+	var verdict FlowVerdict
+	if handler, loaded := s.dispatcher.handler.(UserHandler); loaded {
+		verdict = handler.JudgeFlowWithUser(key.user, key.protocol, key.source, key.destination, firstPacket)
+	} else {
+		verdict = s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
+	}
 	if verdict.Action == ActionBypass && verdict.Port != nil {
 		verdict.Action = ActionFlow
 	}
@@ -459,6 +465,7 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 		for index := range judgement.packets {
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
+			parsed.user = held.meta.user
 			parsed.transport = parsed.transport[:held.transportLength]
 			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
 			if !handled {
@@ -709,11 +716,11 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if nat.routed {
 		natAddress = packet.source.Addr()
 	}
-	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
+	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
 	if !reserved {
 		rangedPort, isRanged := portCapability[PortWithSelectorRange](verdict.Port)
 		if isRanged && rangedPort.ExpandSelectorRanges(packet.protocol) {
-			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
+			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
 		}
 		if !reserved {
 			return nil, createFlowExhausted
@@ -1344,6 +1351,7 @@ func (s *ForwardStage) ReturnParsed(packet []byte, meta ForwardFrameMeta, parsed
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardFlow, *rewriteRule) {
 	key := parsed.flowKey()
+	key.user = ""
 	flow := r.nat.lookup(key)
 	if flow != nil {
 		if flow.owner.dispatcher != r.dispatcher {
