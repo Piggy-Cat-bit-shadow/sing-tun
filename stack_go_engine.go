@@ -217,33 +217,33 @@ type goEngine struct {
 	readWindowFrames int
 	// readWindowNextFrames counts frames that arrived after the window ended but before the loop settled it; they
 	// belong to the next window.
-	readWindowNextFrames       int
-	readWindowNextStart        int64
-	readWindowSettlePending    bool
-	readBatchLimit             int
-	parkedNanos          int64
-	loadWindowStart      int64
-	ackCoalescing        bool
-	inlineTransmitBudget int
-	socketEvents         []goSocketEvent
-	spliceSlots          []goSpliceSlot
-	spliceFree           []uint32
-	spliceDirtyList      *GoConn
-	spliceSegments       [][]byte
-	spliceIovecs         []goIOVector
-	packetSlots          goReadSlots
-	packetReceiveBatch   int
-	packetMessages       [goPacketBatchSize]goPacketMessage
-	packetFrames         [goPacketBatchSize]goUDPFrame
-	packetFrameCount     int
-	packetUploads        [goPacketBatchSize]goPacketUpload
-	packetUploadCount    int
-	packetDirtyList      *goSplicePacket
-	packetIO             goPacketBatchIO
-	packetFlows          map[flowKey]*GoPacketConn
-	packetReadOptions    atomic.Pointer[N.ReadWaitOptions]
-	udpSockets           map[netip.AddrPort]*GoUDPConn
-	tcpListeners         map[netip.AddrPort]*GoListener
+	readWindowNextFrames    int
+	readWindowNextStart     int64
+	readWindowSettlePending bool
+	readBatchLimit          int
+	parkedNanos             int64
+	loadWindowStart         int64
+	ackCoalescing           bool
+	inlineTransmitBudget    int
+	socketEvents            []goSocketEvent
+	spliceSlots             []goSpliceSlot
+	spliceFree              []uint32
+	spliceDirtyList         *GoConn
+	spliceSegments          [][]byte
+	spliceIovecs            []goIOVector
+	packetSlots             goReadSlots
+	packetReceiveBatch      int
+	packetMessages          [goPacketBatchSize]goPacketMessage
+	packetFrames            [goPacketBatchSize]goUDPFrame
+	packetFrameCount        int
+	packetUploads           [goPacketBatchSize]goPacketUpload
+	packetUploadCount       int
+	packetDirtyList         *goSplicePacket
+	packetIO                goPacketBatchIO
+	packetFlows             map[flowKey]*GoPacketConn
+	packetReadOptions       atomic.Pointer[N.ReadWaitOptions]
+	udpSockets              map[netip.AddrPort]*GoUDPConn
+	tcpListeners            map[netip.AddrPort]*GoListener
 
 	flows        map[flowKey]*GoConn
 	flowCapacity int

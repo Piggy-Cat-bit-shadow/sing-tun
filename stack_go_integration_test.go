@@ -3,16 +3,16 @@
 package tun
 
 import (
-	"os"
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -29,13 +29,13 @@ import (
 )
 
 type kernelStackConfig struct {
-	stackFactory         func(StackOptions) (Stack, error)
-	congestion           string
-	prepareStack         func(*Go)
-	mtu                  uint32
-	gso                  bool
-	multiQueue           bool
-	memoryLink           bool
+	stackFactory func(StackOptions) (Stack, error)
+	congestion   string
+	prepareStack func(*Go)
+	mtu          uint32
+	gso          bool
+	multiQueue   bool
+	memoryLink   bool
 	// memoryCapabilities is what the memory device declares for the AAR-style offload paths: the
 	// device header it wants in front of every packet, and whether it computes checksums and accepts
 	// several segments per frame.
@@ -44,13 +44,13 @@ type kernelStackConfig struct {
 	// before it is forwarded to the kernel device. It is how a test observes what the stack itself
 	// put on the wire.
 	memoryOutboundFrame func([]byte)
-	noHandler bool
+	noHandler           bool
 	// afterDevice runs once the platform device exists and before it starts. A test that drives the device's inbound
 	// ring (the read-pool cases) installs its seams here, so the first window is measured with them in place.
 	afterDevice func(Tun)
 	// memoryPressure is what the stack reports as the system's pressure. Tests that check a pressure-driven release
 	// set it; otherwise the stack sees none.
-	memoryPressure func() MemoryPressure
+	memoryPressure       func() MemoryPressure
 	prepare              func(*testing.T, *Options)
 	configure            func(*testing.T, Options)
 	ctx                  context.Context
@@ -68,10 +68,10 @@ type kernelAccept struct {
 }
 
 type kernelStackFixture struct {
-	stack                *Go
+	stack *Go
 	// device is the platform device the fixture opened. Some cases have to reach the device itself - the read
 	// pool tests drive its inbound ring - and keeping the handle here is cheaper than a second constructor.
-	device Tun
+	device               Tun
 	memoryTun            *MemoryTun
 	bridge               *memoryBridge
 	options              Options
@@ -326,10 +326,10 @@ func (b *memoryBridge) completeOffload(frame []byte) [][]byte {
 	deviceHeader := frame[:width]
 	payload := frame[width:]
 	var (
-		needsChecksum bool
-		gsoType       uint8
-		gsoSize       uint16
-		checksumStart uint16
+		needsChecksum  bool
+		gsoType        uint8
+		gsoSize        uint16
+		checksumStart  uint16
 		checksumOffset uint16
 	)
 	if width >= memoryTunVirtioHeaderLen {

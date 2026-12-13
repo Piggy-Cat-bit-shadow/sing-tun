@@ -88,9 +88,9 @@ func (o *controlledIO) inject(packet []byte) {
 }
 
 type enginePoolFixture struct {
-	stack  *Go
-	io     *controlledIO
-	engine *goEngine
+	stack   *Go
+	io      *controlledIO
+	engine  *goEngine
 	settles chan goReadWindowSettlement
 }
 
@@ -129,7 +129,6 @@ func newEnginePoolFixture(t *testing.T, pressure func() MemoryPressure) *engineP
 	t.Cleanup(func() { goReadWindowSettleHook.Store(nil) })
 	return fixture
 }
-
 
 // settleWithTraffic waits for a settlement while keeping a trickle flowing, so a boundary that expires between waits is
 // still observed. It returns the frame count of the window that settled.
@@ -205,10 +204,6 @@ func TestTheEngineSettlesAWindowWithItsOwnFrames(t *testing.T) {
 	}
 }
 
-
-
-
 var _ = sync.Mutex{}
 var _ = atomic.Int64{}
 var _ = buf.NewSize
-

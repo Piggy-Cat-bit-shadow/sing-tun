@@ -46,8 +46,8 @@ type NativeTun struct {
 	readFilter func([]byte) bool
 	// readInjection, when set, is drained before the driver's own ring. It lets a test deliver frames at a rate it
 	// controls instead of whatever the host happens to emit.
-	readInjection chan []byte
-	routeFamilies []winipcfg.AddressFamily
+	readInjection            chan []byte
+	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
 	interfaceChangeListener  *winipcfg.InterfaceChangeCallback

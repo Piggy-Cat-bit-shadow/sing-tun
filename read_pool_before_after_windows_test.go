@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"testing"
 	"time"
-
 )
 
 // goReadPoolFloorForTest is the floor the new policy leaves behind; the comparison spells it out so this file

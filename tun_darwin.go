@@ -55,8 +55,8 @@ type NativeTun struct {
 	// routes is every route this device installed, kept so unsetRoutes removes exactly those
 	// instead of rebuilding the range set from options. Upstream introduced the record; the
 	// fork keeps its batchOnce/handedOver fields around it.
-	routes       []darwinRoute
-	sendMsgX     bool
+	routes   []darwinRoute
+	sendMsgX bool
 	// handedOver is the device-layer configuration decision for a descriptor the platform
 	// handed over (Options.FileDescriptor). The engine's start path consults the same record
 	// through enableMaxPendingPackets, so a batch-sizing option this descriptor refused once is

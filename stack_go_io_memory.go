@@ -128,7 +128,6 @@ func (o *goMemoryIO) armWaitDeadline(deadline goWaitDeadline) {
 	goWaitTimerReset(o.timer, deadline.after)
 }
 
-
 func (o *goMemoryIO) inboundReady() (bool, error) {
 	if o.tun.closed.Load() {
 		return false, os.ErrClosed

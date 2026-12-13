@@ -196,4 +196,3 @@ func TestTheEngineGivesThePoolBackUnderPressure(t *testing.T) {
 	}
 	t.Fatalf("the pool stayed at %d under memory pressure", fixture.engine.readBatchLimit)
 }
-

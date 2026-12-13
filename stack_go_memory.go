@@ -1,8 +1,8 @@
 package tun
 
 import (
-	"sync/atomic"
 	"os"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -53,10 +53,10 @@ type goReadSlots struct {
 	// reads them while the engine goroutine writes them.
 	materialized atomic.Int64
 	released     atomic.Int64
-	buffers []*buf.Buffer
-	region  []byte
-	stride  int
-	woken   int
+	buffers      []*buf.Buffer
+	region       []byte
+	stride       int
+	woken        int
 }
 
 func (s *goReadSlots) configure(count int, stride int) {

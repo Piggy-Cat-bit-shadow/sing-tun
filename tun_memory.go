@@ -32,7 +32,7 @@ type MemoryTunOptions struct {
 	// value is the historical device: no header, no offload.
 	Capabilities MemoryTunCapabilities
 	Outbound     func(packets []*buf.Buffer)
-	Route          func(packet []byte) *OutboundQueue
+	Route        func(packet []byte) *OutboundQueue
 	// OnAttach runs once, when a stack first attaches to the device. A bridge uses it to start
 	// consuming its transport only when the device can accept frames: before a stack attaches,
 	// MemoryTun drops writes (there is no reader yet), so a bridge that read earlier would
