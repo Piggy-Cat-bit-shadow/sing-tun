@@ -611,6 +611,7 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, network strin
 		session := tcpNat.LookupBack(connPort, 0)
 		if session == nil {
 			s.logger.Trace(E.New("unknown session with port ", connPort))
+			_ = conn.Close()
 			continue
 		}
 		goDispatch(func() {
