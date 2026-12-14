@@ -4,8 +4,6 @@ package tun
 
 import "time"
 
-const goDefaultBufferProfile = BufferProfileFull
-
 const (
 	goReceiveCapacityBase = 64 << 10
 	goReceiveCapacityMax  = 4 << 20

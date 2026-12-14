@@ -53,7 +53,6 @@ type Go struct {
 	closed           atomic.Bool
 	validateChecksum bool
 	forwardMulticast bool
-	profile          goProfile
 	// tunFailureHandler is the embedding application's sink for the first unexpected engine
 	// exit of this stack, captured from the context at construction. tunFailureOnce is what
 	// makes that notification per stack rather than per engine: every engine reads the same
@@ -101,15 +100,6 @@ func NewGo(options StackOptions) (*Go, error) {
 			tcpLocals:  make(map[netip.AddrPort]uint32),
 			reserved:   make(map[goPortKey]struct{}),
 		},
-	}
-	bufferProfile := options.BufferProfile
-	if bufferProfile == BufferProfileDefault {
-		bufferProfile = goDefaultBufferProfile
-	}
-	if bufferProfile == BufferProfileCompact {
-		stack.profile = goCompactProfile
-	} else {
-		stack.profile = goFullProfile
 	}
 	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
 	if isMemoryTun {
