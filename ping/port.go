@@ -17,11 +17,21 @@ import (
 
 const defaultFlowTimeout = time.Minute
 
+const (
+	// defaultMaxFlows bounds live ICMP flows per Port. 1024 is far above any real peer set and far
+	// below the point where one socket per flow costs the process its descriptors.
+	defaultMaxFlows = 1024
+	// flowEvictionSample is how many entries one eviction scan looks at before evicting the oldest
+	// it has seen. A full scan on every new flow would turn peer churn into O(n^2) work.
+	flowEvictionSample = 16
+)
+
 type Port struct {
 	ctx         context.Context
 	logger      logger.ContextLogger
 	controlFunc func(destination netip.Addr) control.Func
 	timeout     time.Duration
+	maxFlows    int
 
 	returnAccess sync.Mutex
 	returnPaths  []tun.Return
@@ -46,6 +56,7 @@ func NewPort(ctx context.Context, logger logger.ContextLogger, controlFunc func(
 		logger:      logger,
 		controlFunc: controlFunc,
 		timeout:     timeout,
+		maxFlows:    defaultMaxFlows,
 		flows:       make(map[flowKey]*Destination),
 	}
 }
@@ -154,6 +165,9 @@ func (p *Port) flowFor(source netip.Addr, destination netip.Addr, identifier uin
 	flow, loaded := p.flows[key]
 	if loaded && !flow.IsClosed() {
 		return flow, nil
+	}
+	if !loaded && len(p.flows) >= p.maxFlows {
+		p.evictFlowLocked()
 	}
 	var controlFunc control.Func
 	if p.controlFunc != nil {

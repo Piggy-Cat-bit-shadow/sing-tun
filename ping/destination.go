@@ -106,7 +106,10 @@ func (d *Destination) loopRead() {
 			return
 		}
 		err := d.conn.SetReadDeadline(deadline)
-		if err != nil {
+		if err != nil && !E.IsClosed(err) {
+			// A flow evicted by the bounded table (or closed by its owner) fails this call with a
+			// closed-connection error. That is the expected end of the loop, not a fault worth an
+			// error line for every evicted ICMP flow.
 			d.logger.ErrorContext(d.ctx, E.Cause(err, "set read deadline for ICMP conn"))
 		}
 		buffer := buf.NewSize(maxICMPPacketSize)
