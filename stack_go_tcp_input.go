@@ -170,7 +170,7 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 		return
 	}
 	goDispatch(func() {
-		e.stack.handler.NewConnectionEx(e.stack.ctx, conn, source, destination, nil)
+		e.stack.handler.NewConnectionEx(e.stack.connectionContext(key.user), conn, source, destination, nil)
 	})
 }
 

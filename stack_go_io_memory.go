@@ -195,7 +195,9 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	count := 0
 	dropped := false
 	for count < len(frames) && !o.tun.inbound.empty() {
-		buffer, _, _ := o.tun.inbound.pop()
+		entry := o.tun.inbound.popEntry()
+		buffer := entry.packet
+		user := entry.user
 		// The frame's bytes leave the device queue here, whether the buffer is handed to
 		// the caller or copied out: the reservation made by writePackets is returned so the
 		// device byte budget tracks what is still queued.
@@ -216,7 +218,7 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 			options.PostReturn(buffer)
 		}
 		o.handed = append(o.handed, buffer)
-		frames[count] = goFrame{buffer: buffer}
+		frames[count] = goFrame{buffer: buffer, meta: ForwardFrameMeta{user: user}}
 		count++
 	}
 	remainEmpty := o.tun.inbound.empty()

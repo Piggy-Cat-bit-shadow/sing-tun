@@ -88,7 +88,7 @@ func (e *goEngine) processUDPSegments(frame *goFrame) {
 		buffer := e.gsoSlots.slot(index)
 		buffer.Truncate(e.gsoSizes[index])
 		options.PostReturn(buffer)
-		e.gsoFrame = goFrame{buffer: buffer}
+		e.gsoFrame = goFrame{buffer: buffer, meta: ForwardFrameMeta{user: meta.user}}
 		e.processFrame(&e.gsoFrame)
 	}
 	e.gsoFrame = goFrame{}
@@ -132,6 +132,7 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 	source := M.SocksaddrFromNetIP(parsed.source)
 	destination := M.SocksaddrFromNetIP(parsed.destination)
 	key := e.udpNat.sessionKey(source, destination)
+	key.user = parsed.user
 	userData := &e.udpUserData
 	*userData = goUDPUserData{
 		engine:    e,
@@ -244,7 +245,28 @@ func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, u
 	if directory.udpFlows != nil {
 		directory.udpFlows[data.key] = writer
 	}
-	return true, s.ctx, writer, writer.handleSessionClose
+	return true, s.connectionContext(data.key.user), writer, writer.handleSessionClose
+}
+
+func (s *Go) OpenUDPSession(source netip.AddrPort) error {
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+	if !source.IsValid() {
+		return errGoInvalidAddress
+	}
+	engine, err := s.selectEngine(source)
+	if err != nil {
+		return err
+	}
+	if engine.udpNat == nil {
+		return os.ErrInvalid
+	}
+	sourceAddr := M.SocksaddrFromNetIP(source)
+	key := engine.udpNat.sessionKey(sourceAddr, M.Socksaddr{})
+	userData := &goUDPUserData{engine: engine, key: key, ipVersion: goIPVersion(source.Addr())}
+	engine.udpNat.getOrCreate(key, sourceAddr, M.Socksaddr{}, userData, func(conn *UDPNatConn) {
+		engine.attachUDPSession(conn, userData.created, &FlowVerdict{})
+	})
+	return nil
 }
 
 type goPacketCloseError struct {

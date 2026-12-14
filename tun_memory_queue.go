@@ -478,6 +478,7 @@ type goPacketEntry struct {
 	packet     *buf.Buffer
 	owner      *GoConn
 	segmentEnd uint64
+	user       string
 }
 
 func newGoPacketRing(capacity int) goPacketRing {
@@ -493,6 +494,14 @@ func (r *goPacketRing) full() bool {
 }
 
 func (r *goPacketRing) push(packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
+	r.pushEntry(goPacketEntry{packet: packet, owner: owner, segmentEnd: segmentEnd})
+}
+
+func (r *goPacketRing) pushWithUser(packet *buf.Buffer, owner *GoConn, segmentEnd uint64, user string) {
+	r.pushEntry(goPacketEntry{packet: packet, owner: owner, segmentEnd: segmentEnd, user: user})
+}
+
+func (r *goPacketRing) pushEntry(entry goPacketEntry) {
 	if r.count == len(r.entries) {
 		entries := make([]goPacketEntry, min(max(2*len(r.entries), goPacketRingInitialSize), r.capacity))
 		copied := copy(entries, r.entries[r.head:])
@@ -500,15 +509,20 @@ func (r *goPacketRing) push(packet *buf.Buffer, owner *GoConn, segmentEnd uint64
 		r.entries = entries
 		r.head = 0
 	}
-	r.entries[(r.head+r.count)%len(r.entries)] = goPacketEntry{packet: packet, owner: owner, segmentEnd: segmentEnd}
+	r.entries[(r.head+r.count)%len(r.entries)] = entry
 	r.count++
 }
 
-func (r *goPacketRing) pop() (*buf.Buffer, *GoConn, uint64) {
+func (r *goPacketRing) popEntry() goPacketEntry {
 	entry := r.entries[r.head]
 	r.entries[r.head] = goPacketEntry{}
 	r.head = (r.head + 1) % len(r.entries)
 	r.count--
+	return entry
+}
+
+func (r *goPacketRing) pop() (*buf.Buffer, *GoConn, uint64) {
+	entry := r.popEntry()
 	return entry.packet, entry.owner, entry.segmentEnd
 }
 

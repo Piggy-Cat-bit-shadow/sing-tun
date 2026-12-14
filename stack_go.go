@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -52,6 +53,7 @@ type Go struct {
 	closed           atomic.Bool
 	validateChecksum bool
 	forwardMulticast bool
+	profile          goProfile
 	// tunFailureHandler is the embedding application's sink for the first unexpected engine
 	// exit of this stack, captured from the context at construction. tunFailureOnce is what
 	// makes that notification per stack rather than per engine: every engine reads the same
@@ -100,8 +102,20 @@ func NewGo(options StackOptions) (*Go, error) {
 			reserved:   make(map[goPortKey]struct{}),
 		},
 	}
+	bufferProfile := options.BufferProfile
+	if bufferProfile == BufferProfileDefault {
+		bufferProfile = goDefaultBufferProfile
+	}
+	if bufferProfile == BufferProfileCompact {
+		stack.profile = goCompactProfile
+	} else {
+		stack.profile = goFullProfile
+	}
 	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
 	if isMemoryTun {
+		if _, loaded := stack.handler.(UserHandler); loaded {
+			stack.ctx = auth.ContextWithUser(stack.ctx, "")
+		}
 		stack.validateChecksum = true
 		stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
 			return []goPlatformIO{&goMemoryIO{stack: current, tun: memoryTun, handed: make([]*buf.Buffer, 0, goReadBatch), blocked: make(map[*OutboundQueue]*goBlockedWriters)}}, nil
@@ -115,6 +129,13 @@ func NewGo(options StackOptions) (*Go, error) {
 		stack.inet6Address = options.TunOptions.Inet6Address[0].Addr()
 	}
 	return stack, nil
+}
+
+func (s *Go) connectionContext(user string) context.Context {
+	if user == "" {
+		return s.ctx
+	}
+	return auth.ContextWithUser(s.ctx, user)
 }
 
 // Ownership

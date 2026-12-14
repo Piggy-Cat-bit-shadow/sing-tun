@@ -15,6 +15,7 @@ const (
 )
 
 type fragmentKey struct {
+	user        string
 	source      netip.Addr
 	destination netip.Addr
 	protocol    uint8
@@ -120,6 +121,7 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, size int, now int64
 		return returnPass, nil
 	}
 	key := fragmentKey{
+		user:        parsed.user,
 		source:      parsed.source.Addr(),
 		destination: parsed.destination.Addr(),
 		protocol:    info.protocol,

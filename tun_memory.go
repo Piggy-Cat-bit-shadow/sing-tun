@@ -258,15 +258,23 @@ func (t *MemoryTun) Write(p []byte) (int, error) {
 }
 
 func (t *MemoryTun) WritePackets(packets [][]byte) (int, error) {
-	return t.writePackets(packets, false)
+	return t.writePackets(packets, "", false)
+}
+
+func (t *MemoryTun) WritePacketsWithUser(packets [][]byte, user string) (int, error) {
+	return t.writePackets(packets, user, false)
 }
 
 func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
-	_, err := t.writePackets(packets, true)
+	return t.WaitWritePacketsWithUser(packets, "")
+}
+
+func (t *MemoryTun) WaitWritePacketsWithUser(packets [][]byte, user string) error {
+	_, err := t.writePackets(packets, user, true)
 	return err
 }
 
-func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+func (t *MemoryTun) writePackets(packets [][]byte, user string, wait bool) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -341,7 +349,7 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		buffer := buf.NewSize(int(frameBytes))
 		buffer.Resize(headroom, 0)
 		buffer.Write(packet)
-		t.inbound.push(buffer, nil, 0)
+		t.inbound.pushWithUser(buffer, nil, 0, user)
 		accepted++
 	}
 	t.inboundAccess.Unlock()

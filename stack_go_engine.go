@@ -1031,6 +1031,7 @@ func (e *goEngine) processFrame(frame *goFrame) {
 	if e.stack.validateChecksum && parsed.ipVersion == 4 && !header.IPv4(parsed.network).IsChecksumValid() {
 		return
 	}
+	parsed.user = frame.meta.user
 	if e.dropNonUnicast(&parsed) {
 		return
 	}
@@ -1043,6 +1044,17 @@ func (e *goEngine) processFrame(frame *goFrame) {
 		return
 	}
 	e.processParsed(frame.buffer, frame.meta, &parsed)
+}
+
+func (e *goEngine) lookupTCP(key flowKey) *GoConn {
+	conn := e.flows[key]
+	if conn == nil && key.user != "" {
+		key.user = ""
+		if socket := e.flows[key]; socket != nil && socket.socket {
+			return socket
+		}
+	}
+	return conn
 }
 
 func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *forwardPacket) {
@@ -1088,7 +1100,7 @@ func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, pars
 	}
 	establishedTCP := parsed.protocol == uint8(header.TCPProtocolNumber) && parsed.hasFlow && !parsed.isPureTCPSyn()
 	if establishedTCP {
-		conn := e.flows[parsed.flowKey()]
+		conn := e.lookupTCP(parsed.flowKey())
 		if conn != nil {
 			e.inputTCP(conn, parsed)
 			return
@@ -1260,6 +1272,7 @@ type goReassemblyRange struct {
 }
 
 type goReassemblyEntry struct {
+	user         string
 	active       bool
 	headerSeen   bool
 	ipVersion    uint8
@@ -1288,7 +1301,7 @@ func (e *goEngine) reassembleIPv4(packet []byte, parsed *forwardPacket) {
 	if headerLength < header.IPv4MinimumSize || headerLength > len(packet) || headerLength > goReassemblyHeadroom {
 		return
 	}
-	entry := e.reassemblyEntry(4, uint8(ipHdr.TransportProtocol()), parsed.source.Addr(), parsed.destination.Addr(), uint32(ipHdr.ID()))
+	entry := e.reassemblyEntry(4, uint8(ipHdr.TransportProtocol()), parsed.source.Addr(), parsed.destination.Addr(), uint32(ipHdr.ID()), parsed.user)
 	offset := int(ipHdr.FragmentOffset())
 	if offset == 0 {
 		copy(entry.buffer.Range(entry.headroom-headerLength, entry.headroom), packet[:headerLength])
@@ -1307,7 +1320,7 @@ func (e *goEngine) reassembleIPv6(packet []byte, parsed *forwardPacket) {
 	if !fragHdr.IsValid() {
 		return
 	}
-	entry := e.reassemblyEntry(6, fragHdr.NextHeader(), parsed.source.Addr(), parsed.destination.Addr(), fragHdr.ID())
+	entry := e.reassemblyEntry(6, fragHdr.NextHeader(), parsed.source.Addr(), parsed.destination.Addr(), fragHdr.ID(), parsed.user)
 	if !entry.headerSeen {
 		copy(entry.buffer.Range(entry.headroom-header.IPv6MinimumSize, entry.headroom), packet[:header.IPv6MinimumSize])
 		entry.headerLength = header.IPv6MinimumSize
@@ -1316,7 +1329,7 @@ func (e *goEngine) reassembleIPv6(packet []byte, parsed *forwardPacket) {
 	e.reassemblyAdd(entry, int(fragHdr.FragmentOffset())*8, fragHdr.Payload(), fragHdr.More())
 }
 
-func (e *goEngine) reassemblyEntry(ipVersion uint8, protocol uint8, source netip.Addr, destination netip.Addr, ident uint32) *goReassemblyEntry {
+func (e *goEngine) reassemblyEntry(ipVersion uint8, protocol uint8, source netip.Addr, destination netip.Addr, ident uint32, user string) *goReassemblyEntry {
 	now := e.coarseTime.Load()
 	var free *goReassemblyEntry
 	var oldest *goReassemblyEntry
@@ -1332,7 +1345,7 @@ func (e *goEngine) reassemblyEntry(ipVersion uint8, protocol uint8, source netip
 			continue
 		}
 		if entry.ipVersion == ipVersion && entry.protocol == protocol && entry.ident == ident &&
-			entry.source == source && entry.destination == destination {
+			entry.source == source && entry.destination == destination && entry.user == user {
 			return entry
 		}
 		if oldest == nil || entry.deadline < oldest.deadline {
@@ -1359,6 +1372,7 @@ func (e *goEngine) reassemblyEntry(ipVersion uint8, protocol uint8, source netip
 	entry.source = source
 	entry.destination = destination
 	entry.ident = ident
+	entry.user = user
 	entry.deadline = now + int64(goReassemblyTimeout)
 	entry.headerLength = 0
 	entry.totalLength = -1
@@ -1453,7 +1467,8 @@ func (e *goEngine) completeReassembly(entry *goReassemblyEntry) {
 	if !ok || parsed.fragment {
 		return
 	}
-	e.processParsed(buffer, ForwardFrameMeta{}, &parsed)
+	parsed.user = entry.user
+	e.processParsed(buffer, ForwardFrameMeta{user: entry.user}, &parsed)
 	e.flushPacketUploads()
 	e.platformIO.flush()
 }
