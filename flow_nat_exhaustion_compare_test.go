@@ -109,25 +109,32 @@ func (f *rangeStage) flowPresent(source, destination netip.AddrPort) bool {
 	return entry != nil && entry.action == ActionFlow
 }
 
-// reverseResolves reports whether the NAT still resolves the reverse key a peer's reply would carry
-// for this server: exactly what matchReverse looks up before a reply reaches a client.
-//
-// A UDP reply in production travels through the UDP socket's own return path, so pushing a raw reply
-// through portReturn would prove nothing here; the reverse key is the shared half.
-func (f *rangeStage) reverseResolves(server netip.AddrPort) bool {
+// reverseKeyFor returns the exact key a peer's reply would be matched under, captured while the
+// mapping still exists. Querying that key directly is the property under test: a scan of the current
+// mapping table would report "no match" after a sweep even if the old key lingered, which is the one
+// outcome these fixtures exist to rule out.
+func (f *rangeStage) reverseKeyFor(server netip.AddrPort) (flowKey, bool) {
 	nat := f.stage.dispatcher.natFor(f.port)
 	if nat == nil {
-		return false
+		return flowKey{}, false
 	}
 	nat.access.Lock()
 	defer nat.access.Unlock()
 	for key, mapping := range nat.mappings {
-		reverseKey := nat.reverseKeyFor(uint8(17), key.portAddress, server, mapping.selector)
-		if nat.lookup(reverseKey) != nil {
-			return true
-		}
+		return nat.reverseKeyFor(uint8(17), key.portAddress, server, mapping.selector), true
 	}
-	return false
+	return flowKey{}, false
+}
+
+// reverseFlow looks the captured reverse key up; nil means a reply could no longer be attributed.
+func (f *rangeStage) reverseFlow(key flowKey) *forwardFlow {
+	nat := f.stage.dispatcher.natFor(f.port)
+	if nat == nil {
+		return nil
+	}
+	nat.access.Lock()
+	defer nat.access.Unlock()
+	return nat.lookup(key)
 }
 
 // mappingCount is how many NAT mappings the port currently holds; one per live UDP flow.
@@ -162,10 +169,18 @@ func TestFullRangeRefusesTheNewFlowAndKeepsTheOldOnes(t *testing.T) {
 		t.Fatal("refusing the new flow dropped the established one")
 	}
 
-	// The established flow keeps its reverse mapping while the range is full, which is what a reply
-	// from the peer needs in order to reach the client.
-	if !fixture.reverseResolves(server) {
+	// The established flow keeps its reverse mapping while the range is full, and that mapping still
+	// points at the established flow - which is the attribution a peer's reply needs.
+	reverseKey, ok := fixture.reverseKeyFor(server)
+	if !ok {
+		t.Fatal("the established flow has no reverse mapping at all")
+	}
+	owner := fixture.reverseFlow(reverseKey)
+	if owner == nil {
 		t.Fatal("refusing the new flow dropped the established flow's reverse mapping")
+	}
+	if owner.owner != fixture.stage {
+		t.Fatal("the reverse mapping no longer belongs to the established flow")
 	}
 	if got := fixture.mappingCount(); got != 1 {
 		t.Fatalf("mappings while the range is full = %d, want the established flow only (1)", got)
@@ -189,11 +204,23 @@ func TestExpiredFlowReturnsItsSelectorToTheNextFlow(t *testing.T) {
 	if !fixture.flowPresent(first, server) {
 		t.Fatal("the first flow did not install, so the scenario never started")
 	}
-	if !fixture.reverseResolves(server) {
+	reverseKey, ok := fixture.reverseKeyFor(server)
+	if !ok {
 		t.Fatal("a live flow has no reverse mapping, so the reverse direction never worked")
+	}
+	firstFlow := fixture.reverseFlow(reverseKey)
+	if firstFlow == nil {
+		t.Fatal("the live flow's reverse key does not resolve")
 	}
 	if got := fixture.mappingCount(); got != 1 {
 		t.Fatalf("mappings for one live flow = %d, want 1", got)
+	}
+
+	// While the single selector is held, the second five-tuple is refused. The expiry scenario needs
+	// this refusal too: without it, "the retry succeeds" would not show that a refusal had happened.
+	fixture.dispatch(t, second, server, "b")
+	if fixture.flowPresent(second, server) {
+		t.Fatal("a full range installed the second flow, so the scenario never reached the refusal")
 	}
 
 	// Advance the stage's clock past the flow's idle deadline and run the normal sweep. sweep takes
@@ -203,21 +230,32 @@ func TestExpiredFlowReturnsItsSelectorToTheNextFlow(t *testing.T) {
 		t.Fatal("the sweep kept an idle-expired flow, so its selector was never released")
 	}
 
-	// The old reverse mapping is gone: a reply for that peer could no longer reach the client.
-	if fixture.reverseResolves(server) {
-		t.Fatal("the reverse mapping outlived the sweep, so the expired flow still owns a window")
+	// The captured key must no longer resolve: the reverse mapping was removed, not merely hidden by
+	// an empty table.
+	if fixture.reverseFlow(reverseKey) != nil {
+		t.Fatal("the expired flow's reverse mapping outlived the sweep, so its key still attributes a reply")
 	}
 	if got := fixture.mappingCount(); got != 0 {
 		t.Fatalf("mappings after the sweep = %d, want 0", got)
 	}
 
-	// The selector came back: the previously refused five-tuple installs and rebuilds the mapping.
-	fixture.dispatch(t, second, server, "b")
+	// The selector came back: the previously refused five-tuple installs and rebuilds a mapping.
+	fixture.dispatch(t, second, server, "b2")
 	if !fixture.flowPresent(second, server) {
-		t.Fatal("the selector never came back: the next flow was refused after the sweep")
+		t.Fatal("the selector never came back: the previously refused five-tuple was still refused after the sweep")
 	}
-	if !fixture.reverseResolves(server) {
-		t.Fatal("the reverse mapping was not rebuilt for the next flow")
+	rebuiltKey, ok := fixture.reverseKeyFor(server)
+	if !ok {
+		t.Fatal("the next flow got no reverse mapping")
+	}
+	rebuilt := fixture.reverseFlow(rebuiltKey)
+	if rebuilt == nil {
+		t.Fatal("the next flow's reverse key does not resolve")
+	}
+	// The one-selector range hands the same selector to the next flow, so the reverse key is the same
+	// key by construction. What must differ is the flow it attributes: the old one is gone.
+	if rebuilt == firstFlow {
+		t.Fatal("the reverse key still attributes replies to the expired flow, so its mapping survived")
 	}
 	if got := fixture.mappingCount(); got != 1 {
 		t.Fatalf("mappings after the retry = %d, want 1", got)
