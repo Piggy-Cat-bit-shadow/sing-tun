@@ -43,7 +43,7 @@ type icmpFlowKey struct {
 }
 
 type icmpFlow struct {
-	mark     uint32
+	mark     int64
 	port     Port
 	tracker  FlowTracker
 	deadline time.Time
@@ -102,8 +102,10 @@ func (f *ICMPForwarder) Close() error {
 
 func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 	handler := f.handler
-	if f.Users != nil {
-		handler = &f.Users[pkt.Mark]
+	var userName string
+	if user := gVisorUserForMark(f.Users, pkt.Mark); user != nil {
+		handler = user
+		userName = user.Name
 	}
 	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
 		ipHdr := header.IPv4(pkt.NetworkHeader().Slice())
@@ -122,7 +124,7 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 		}
 		source := netip.AddrPortFrom(key.source, identifier)
 		destination := netip.AddrPortFrom(key.destination, identifier)
-		verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.ICMPv4ProtocolNumber), source, destination)
+		verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.ICMPv4ProtocolNumber), source, destination, userName)
 		if !loaded {
 			verdict = handler.JudgeFlow(uint8(header.ICMPv4ProtocolNumber), source, destination, nil)
 		}
@@ -190,7 +192,7 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 		}
 		source := netip.AddrPortFrom(key.source, identifier)
 		destination := netip.AddrPortFrom(key.destination, identifier)
-		verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.ICMPv6ProtocolNumber), source, destination)
+		verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.ICMPv6ProtocolNumber), source, destination, userName)
 		if !loaded {
 			verdict = handler.JudgeFlow(uint8(header.ICMPv6ProtocolNumber), source, destination, nil)
 		}
@@ -258,7 +260,7 @@ func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) 
 		if flow.closed.Load() {
 			delete(f.flows, key)
 			loaded = false
-		} else if f.Users != nil && flow.mark != pkt.Mark {
+		} else if flow.mark != gVisorUserMark(f.Users, pkt.Mark) {
 			delete(f.flows, key)
 			flow.close(FlowCloseReset)
 			loaded = false
@@ -310,7 +312,9 @@ func (f *ICMPForwarder) installFlow(key icmpFlowKey, verdict FlowVerdict, pkt *s
 			}
 		}
 	}
-	flow := &icmpFlow{mark: pkt.Mark, port: port, deadline: now.Add(defaultICMPTimeout)}
+	// Normalize the mark so every invalid mark is the same anonymous identity as an
+	// unmarked packet, instead of looking like a different user per invalid value.
+	flow := &icmpFlow{mark: gVisorUserMark(f.Users, pkt.Mark), port: port, deadline: now.Add(defaultICMPTimeout)}
 	if verdict.NewTracker != nil {
 		flow.tracker = verdict.NewTracker()
 	}

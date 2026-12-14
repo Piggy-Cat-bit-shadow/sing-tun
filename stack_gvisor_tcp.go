@@ -81,7 +81,8 @@ func (f *TCPForwarder) Forward(r *tcp.ForwarderRequest) {
 	destination := M.SocksaddrFrom(AddrFromAddress(r.ID().LocalAddress), r.ID().LocalPort)
 	// The tunnel-side flow already judged this connection; reusing that verdict keeps the two
 	// answers identical instead of calling the rule engine a second time.
-	verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.TCPProtocolNumber), source.AddrPort(), destination.AddrPort())
+	// TCP has no GVisorUser association in this path, so it can only reuse an anonymous verdict.
+	verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.TCPProtocolNumber), source.AddrPort(), destination.AddrPort(), "")
 	if !loaded {
 		verdict = f.handler.JudgeFlow(uint8(header.TCPProtocolNumber), source.AddrPort(), destination.AddrPort(), nil)
 	}

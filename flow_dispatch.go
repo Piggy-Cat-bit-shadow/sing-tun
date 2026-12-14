@@ -669,11 +669,16 @@ func (s *ForwardStage) installAccept(key flowKey, packet *forwardPacket, verdict
 // acceptedVerdict returns the verdict already recorded for an accepted flow, if this dispatcher has
 // one. It lets the gvisor-side forwarders (TCP, UDP and ICMP) reuse the decision the tunnel flow
 // made instead of calling JudgeFlow a second time.
-func (d *ForwardDispatcher) acceptedVerdict(protocol uint8, source netip.AddrPort, destination netip.AddrPort) (FlowVerdict, bool) {
+//
+// The lookup key is the flow key: five-tuple plus the authenticated user. A verdict is per-user
+// state, so an anonymous verdict (user "") must never answer for a named user's flow, and a named
+// user's verdict must never answer for another user or for anonymous traffic. Callers pass the
+// user selected by the packet mark ("" when the mark is absent or invalid).
+func (d *ForwardDispatcher) acceptedVerdict(protocol uint8, source netip.AddrPort, destination netip.AddrPort, user string) (FlowVerdict, bool) {
 	if d == nil || d.closed.Load() {
 		return FlowVerdict{}, false
 	}
-	key := flowKey{protocol: protocol, source: source, destination: destination}
+	key := flowKey{user: user, protocol: protocol, source: source, destination: destination}
 	now := d.now()
 	d.stagesAccess.Lock()
 	stages := d.stages

@@ -57,10 +57,7 @@ func (f *UDPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pac
 	destination := M.SocksaddrFrom(AddrFromAddress(id.LocalAddress), id.LocalPort)
 	data := pkt.Data()
 	payload, _ := data.PullUp(data.Size())
-	var user string
-	if f.Users != nil {
-		user = f.Users[pkt.Mark].Name
-	}
+	user := gVisorUserName(f.Users, pkt.Mark)
 	f.udpNat.newPacket([][]byte{payload}, source, destination, pkt, user)
 	return true
 }
@@ -85,11 +82,12 @@ func (f *UDPForwarder) PreparePacketConnection(source M.Socksaddr, destination M
 		sourceNetwork = header.IPv6ProtocolNumber
 	}
 	handler, ctx := f.handler, f.ctx
-	if f.Users != nil {
-		user := &f.Users[firstPacketBuffer.Mark]
+	var userName string
+	if user := gVisorUserForMark(f.Users, firstPacketBuffer.Mark); user != nil {
 		handler, ctx = user, user.Context
+		userName = user.Name
 	}
-	verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort())
+	verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort(), userName)
 	if !loaded {
 		verdict = handler.JudgeFlow(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort(), firstPacket)
 	}
