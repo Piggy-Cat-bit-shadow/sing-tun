@@ -16,6 +16,7 @@ package tun
 //     second judgement.
 
 import (
+	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -98,6 +99,14 @@ type parsedDispatchFixture struct {
 	passesAccess sync.Mutex
 	passesTotal  int
 	passesFrom   map[netip.Addr]int
+	passesMarker map[string]int
+
+	// resumeAccess tracks ResumeJudged calls that are still running. The pump drops a judgement and
+	// its held packets from the stage under the lock before it calls process without it, so judging
+	// and held can both read zero while the callbacks are still in flight. Only resumeActive == 0
+	// proves every packet the pump decided to hand back has actually reached process.
+	resumeAccess sync.Mutex
+	resumeActive int
 }
 
 func newParsedDispatchFixture(t *testing.T) *parsedDispatchFixture {
@@ -107,14 +116,13 @@ func newParsedDispatchFixture(t *testing.T) *parsedDispatchFixture {
 	writeback := &routedWriteback{headroom: 9}
 	dispatcher := NewForwardDispatcher(handler, writeback, logger.NOP(), UDPNatOptions{}, 0)
 	fixture := &parsedDispatchFixture{
-		dispatcher: dispatcher,
-		handler:    handler,
-		port:       port,
-		passesFrom: make(map[netip.Addr]int),
+		dispatcher:   dispatcher,
+		handler:      handler,
+		port:         port,
+		passesFrom:   make(map[netip.Addr]int),
+		passesMarker: make(map[string]int),
 	}
-	fixture.stage = dispatcher.NewStage(writeback, func() {
-		fixture.stage.ResumeJudged(fixture.process)
-	})
+	fixture.stage = dispatcher.NewStage(writeback, fixture.resume)
 	t.Cleanup(func() {
 		// Order independent by construction: a judgement that finishes after Close finds its own
 		// entry gone and installs nothing, which the existing tests cover on their own.
@@ -122,6 +130,27 @@ func newParsedDispatchFixture(t *testing.T) *parsedDispatchFixture {
 		dispatcher.Close()
 	})
 	return fixture
+}
+
+// resume is the stack side's pump driver. It brackets the whole ResumeJudged call, callbacks
+// included, so the test can wait for the hand-backs themselves and not merely for the judgement
+// bookkeeping the pump clears under the stage lock before it starts calling process.
+func (f *parsedDispatchFixture) resume() {
+	f.resumeAccess.Lock()
+	f.resumeActive++
+	f.resumeAccess.Unlock()
+	defer func() {
+		f.resumeAccess.Lock()
+		f.resumeActive--
+		f.resumeAccess.Unlock()
+	}()
+	f.stage.ResumeJudged(f.process)
+}
+
+func (f *parsedDispatchFixture) resumeIdle() bool {
+	f.resumeAccess.Lock()
+	defer f.resumeAccess.Unlock()
+	return f.resumeActive == 0
 }
 
 // process is the stack side of the resume pump. It only counts, because a packet handed back is a
@@ -132,6 +161,9 @@ func (f *parsedDispatchFixture) process(packet []byte, _ ForwardFrameMeta) {
 	f.passesTotal++
 	if ok {
 		f.passesFrom[parsed.source.Addr()]++
+		if parsed.protocol == uint8(header.UDPProtocolNumber) && len(parsed.transport) >= header.UDPMinimumSize {
+			f.passesMarker[string(header.UDP(parsed.transport).Payload())]++
+		}
 	}
 	f.passesAccess.Unlock()
 }
@@ -150,6 +182,16 @@ func (f *parsedDispatchFixture) passTotal() int {
 	f.passesAccess.Lock()
 	defer f.passesAccess.Unlock()
 	return f.passesTotal
+}
+
+func (f *parsedDispatchFixture) markerCounts() map[string]int {
+	f.passesAccess.Lock()
+	defer f.passesAccess.Unlock()
+	counts := make(map[string]int, len(f.passesMarker))
+	for marker, count := range f.passesMarker {
+		counts[marker] = count
+	}
+	return counts
 }
 
 // parsedStageState is the stage's judgement state, read under the stage's own lock so a judge
@@ -194,6 +236,17 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	stage := fixture.stage
 	handler := fixture.handler
 
+	// Every injected packet gets a payload that is unique across the whole test. The pump hands a
+	// packet back by copying its bytes, so the payload is the only identity that survives the trip:
+	// per-source-Port sums cannot tell "one dropped, one delivered twice" apart from "all delivered
+	// once", while these markers can.
+	markerSeq := 0
+	newMarked := func(source, destination netip.AddrPort, tag string) (parsedFrame, string) {
+		markerSeq++
+		marker := fmt.Sprintf("%s#%d", tag, markerSeq)
+		return newParsedFrame(t, flowPacket(source, destination, marker)), marker
+	}
+
 	// One client per role, so the pump's hand-backs can be attributed exactly: the parked flow, the
 	// flows that fill the stage budget, the flow installed while the parked verdict runs, and the
 	// flow that is forwarded through a real Port.
@@ -206,9 +259,9 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	forwardedServer := netip.MustParseAddrPort("93.184.216.34:443")
 	lateServer := netip.MustParseAddrPort("93.184.216.34:8443")
 
-	forwardedFlow := newParsedFrame(t, flowPacket(forwardedClient, forwardedServer, "forwarded"))
+	forwardedFlow, _ := newMarked(forwardedClient, forwardedServer, "forwarded")
 	forwardedKey := forwardedFlow.parsed.flowKey()
-	parkedFlow := newParsedFrame(t, flowPacket(parkedClient, parkedServer, "parked"))
+	parkedFlow, parkedMarker := newMarked(parkedClient, parkedServer, "parked")
 	parkedKey := parkedFlow.parsed.flowKey()
 
 	// A real flow entry first, so the stage starts from the state the engine has after a verdict and
@@ -232,10 +285,11 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	// hanging the package.
 	const floodSize = flowHoldPerFlow + 40
 	flood := make([]parsedFrame, floodSize-1)
+	floodMarkers := make([]string, floodSize-1)
 	for index := range flood {
-		flood[index] = newParsedFrame(t, flowPacket(parkedClient, parkedServer, "parked-flood"))
+		flood[index], floodMarkers[index] = newMarked(parkedClient, parkedServer, "parked-flood")
 	}
-	forwardedAgain := newParsedFrame(t, flowPacket(forwardedClient, forwardedServer, "forwarded-again"))
+	forwardedAgain, _ := newMarked(forwardedClient, forwardedServer, "forwarded-again")
 
 	type floodObservation struct {
 		firstConsumed bool
@@ -313,7 +367,7 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	// A fresh five-tuple is installed while the parked verdict is still running: the pump applies
 	// that verdict without waiting for the parked one, which is the non-blocking property seen from
 	// the installing side instead of the returning side.
-	lateFlow := newParsedFrame(t, flowPacket(lateClient, lateServer, "installed-while-parked"))
+	lateFlow, lateMarker := newMarked(lateClient, lateServer, "installed-while-parked")
 	lateKey := lateFlow.parsed.flowKey()
 	if !fixture.dispatchParsed(lateFlow) {
 		t.Fatal("the first packet of a new flow must be consumed by its judgement")
@@ -341,9 +395,10 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	// Fill the stage with distinct five-tuples that park as well: every one of them keeps the stage
 	// budget honest, because none of their verdicts can be applied before the gate opens.
 	fillers := make([]parsedFrame, flowHoldCapacity+64)
+	fillerMarkers := make([]string, len(fillers))
 	for index := range fillers {
 		source := netip.AddrPortFrom(fillerClient, uint16(20000+index))
-		fillers[index] = newParsedFrame(t, flowPacket(source, parkedServer, "fill"))
+		fillers[index], fillerMarkers[index] = newMarked(source, parkedServer, "fill")
 	}
 	// The two flows above were judged as well, so the filler judgements are counted from here.
 	callsBeforeFill := handler.calls.Load()
@@ -400,9 +455,9 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 
 	// The verdict returns: the pump installs the flow and hands every parked packet back once.
 	handler.release()
-	waitForParsedStage(t, "every parked judgement to be applied", func() bool {
+	waitForParsedStage(t, "every parked judgement to be applied and every hand-back to finish", func() bool {
 		state := fixture.state(parkedKey)
-		return state.judging == 0 && state.held == 0
+		return state.judging == 0 && state.held == 0 && fixture.resumeIdle()
 	})
 	if parked := handler.parked.Load(); parked != 0 {
 		t.Fatalf("%d judge goroutines are still inside JudgeFlow after the gate opened", parked)
@@ -425,11 +480,42 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 		t.Fatalf("the pump handed %d packets back in total, want %d (the %d it parked plus the flow installed while parked)",
 			got, flowHoldCapacity+1, flowHoldCapacity)
 	}
+	// Every packet the pump was supposed to hand back is identified by its own marker, so this
+	// pins "exactly once" per packet: the parked flow's initial packet plus the flowHoldPerFlow-1
+	// later packets that fit its share, the wantFillers filler packets that fit the stage budget,
+	// and the packet of the flow installed while the verdict was parked. Packets past either bound,
+	// and packets of flows that took a table entry, have markers that must never be handed back.
+	expectedMarkers := make([]string, 0, flowHoldCapacity+1)
+	expectedMarkers = append(expectedMarkers, parkedMarker)
+	expectedMarkers = append(expectedMarkers, floodMarkers[:flowHoldPerFlow-1]...)
+	expectedMarkers = append(expectedMarkers, fillerMarkers[:wantFillers]...)
+	expectedMarkers = append(expectedMarkers, lateMarker)
+	expectedSet := make(map[string]struct{}, len(expectedMarkers))
+	for _, marker := range expectedMarkers {
+		expectedSet[marker] = struct{}{}
+	}
+	handedBack := fixture.markerCounts()
+	for _, marker := range expectedMarkers {
+		switch got := handedBack[marker]; got {
+		case 1:
+		case 0:
+			t.Fatalf("the pump never handed back the packet marked %q", marker)
+		default:
+			t.Fatalf("the pump handed back the packet marked %q %d times, want exactly once", marker, got)
+		}
+	}
+	for marker, got := range handedBack {
+		if _, expected := expectedSet[marker]; !expected {
+			t.Fatalf("the pump handed back the packet marked %q %d times, but no packet with that marker was expected back",
+				marker, got)
+		}
+	}
 
 	// The resumed flow is on the fast path afterwards: its entry answers the next packet and no
 	// second judgement is started.
 	calls := handler.calls.Load()
-	if fixture.dispatchParsed(newParsedFrame(t, flowPacket(parkedClient, parkedServer, "after-resume"))) {
+	afterResume, _ := newMarked(parkedClient, parkedServer, "after-resume")
+	if fixture.dispatchParsed(afterResume) {
 		t.Fatal("a packet of the resumed flow must continue to the stack, not start a new judgement")
 	}
 	if callsAfter := handler.calls.Load(); callsAfter != calls {
@@ -440,7 +526,7 @@ func TestDispatchParsedJudgementIsNonBlockingBoundedAndResumable(t *testing.T) {
 	}
 
 	// The flow that was installed before the gate opened still forwards as well.
-	forwardedFinal := newParsedFrame(t, flowPacket(forwardedClient, forwardedServer, "forwarded-final"))
+	forwardedFinal, _ := newMarked(forwardedClient, forwardedServer, "forwarded-final")
 	if !fixture.dispatchParsed(forwardedFinal) {
 		t.Fatal("the installed flow must still take the flow path after the parked one resumed")
 	}
