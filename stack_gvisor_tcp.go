@@ -16,6 +16,11 @@ import (
 )
 
 type TCPForwarder struct {
+	// Users resolves a packet mark to an authenticated user, matching the UDP and ICMP
+	// forwarders. This path is anonymous-only: it has no per-user verdict reuse or connection
+	// attribution, so a packet whose mark selects a configured user is refused below instead of
+	// being silently treated as anonymous.
+	Users                []GVisorUser
 	ctx                  context.Context
 	stack                *stack.Stack
 	handler              Handler
@@ -45,6 +50,12 @@ func NewTCPForwarderWithLoopback(ctx context.Context, stack *stack.Stack, handle
 }
 
 func (f *TCPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+	if gVisorUserMark(f.Users, pkt.Mark) != gVisorAnonymousUserMark {
+		// Fail closed: TCP has no user dimension here, and a named request must not silently
+		// reuse the anonymous accepted verdict or the anonymous handler. Consuming the packet
+		// without forwarding it keeps it away from both.
+		return true
+	}
 	for _, inet4LoopbackAddress := range f.inet4LoopbackAddress {
 		if id.LocalAddress == inet4LoopbackAddress {
 			ipHdr := pkt.Network().(header.IPv4)
@@ -82,6 +93,8 @@ func (f *TCPForwarder) Forward(r *tcp.ForwarderRequest) {
 	// The tunnel-side flow already judged this connection; reusing that verdict keeps the two
 	// answers identical instead of calling the rule engine a second time.
 	// TCP has no GVisorUser association in this path, so it can only reuse an anonymous verdict.
+	// HandlePacket refuses every packet whose mark selects a configured user before the request
+	// reaches the forwarder, so this lookup cannot run for a named request.
 	verdict, loaded := f.dispatcher.acceptedVerdict(uint8(header.TCPProtocolNumber), source.AddrPort(), destination.AddrPort(), "")
 	if !loaded {
 		verdict = f.handler.JudgeFlow(uint8(header.TCPProtocolNumber), source.AddrPort(), destination.AddrPort(), nil)

@@ -443,3 +443,210 @@ func TestGoReassemblyIsolatesUsers(t *testing.T) {
 		t.Fatal("the handler did not receive both users' complete datagrams")
 	}
 }
+
+// TestNamedUserPortFlowIsRejectedAndLateReturnIsNotDelivered pins the fail-closed rule for the
+// dispatcher's port-forwarding path: a named judgment that asks for a forwarded flow needs a
+// return attribution this dispatcher does not have. The request is rejected (an ICMP
+// destination-unreachable is written), no flow is installed, and a late reply for the same
+// five-tuple is not delivered to any later user.
+func TestNamedUserPortFlowIsRejectedAndLateReturnIsNotDelivered(t *testing.T) {
+	port := &routedPortStub{}
+	writeback := &routedWriteback{headroom: 9}
+	handler := &userDimensionHandler{
+		verdict: func(string) FlowVerdict {
+			return FlowVerdict{
+				Action:      ActionFlow,
+				Port:        port,
+				Destination: netip.MustParseAddrPort("10.0.0.1:443"),
+			}
+		},
+	}
+	dispatcher := NewForwardDispatcher(handler, writeback, logger.NOP(), UDPNatOptions{}, 0)
+	t.Cleanup(dispatcher.Close)
+	stage := dispatcher.NewStage(writeback, nil)
+	if dispatcher.natFor(port) == nil {
+		t.Fatal("the routed port was not registered")
+	}
+
+	source := netip.MustParseAddrPort("10.0.0.2:40000")
+	destination := netip.MustParseAddrPort("203.0.113.9:443")
+	packet := buildReturnPacket(source, destination, []byte("named-flow"))
+	for index, user := range []string{"alice", "bob", "alice"} {
+		parsed, ok := parseForwardPacket(packet)
+		if !ok {
+			t.Fatal("the test packet did not parse")
+		}
+		// Only the metadata carries the user; DispatchParsed must not let this become anonymous.
+		if !stage.DispatchParsed(packet, ForwardFrameMeta{user: user}, &parsed) {
+			t.Fatalf("the %q request was not dispatched", user)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			stage.access.Lock()
+			staged := len(stage.writebackBatch)
+			stage.access.Unlock()
+			if staged >= index+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the %q request was not rejected", user)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		handler.access.Lock()
+		judged := len(handler.judged)
+		handler.access.Unlock()
+		if judged == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("named requests were not all judged: judged=%d", judged)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if judged := handler.judgedUsers(); len(judged) != 3 ||
+		judged[0] != "alice" || judged[1] != "bob" || judged[2] != "alice" {
+		t.Fatalf("named requests were anonymized or misattributed: judged users = %v", judged)
+	}
+
+	stage.access.Lock()
+	tableEntries := len(stage.table)
+	stage.access.Unlock()
+	if tableEntries != 0 {
+		t.Fatalf("a named request installed %d flow table entries, want 0", tableEntries)
+	}
+	nat := dispatcher.natFor(port)
+	if nat != nil {
+		nat.access.Lock()
+		mappingCount := len(nat.mappings)
+		nat.access.Unlock()
+		flowCount := 0
+		nat.access.RLock()
+		for index := range nat.shards {
+			nat.shards[index].access.RLock()
+			flowCount += len(nat.shards[index].flows)
+			nat.shards[index].access.RUnlock()
+		}
+		nat.access.RUnlock()
+		if mappingCount != 0 || flowCount != 0 {
+			t.Fatalf("a named request installed NAT state: mappings=%d flows=%d", mappingCount, flowCount)
+		}
+	}
+
+	stage.Flush()
+	if len(writeback.packets) != 3 {
+		t.Fatalf("writeback received %d packets, want 3 rejections", len(writeback.packets))
+	}
+	for index, written := range writeback.packets {
+		if len(written) < writeback.headroom+header.IPv4MinimumSize {
+			t.Fatalf("rejection %d is too short: %d bytes", index, len(written))
+		}
+		ipHdr := header.IPv4(written[writeback.headroom:])
+		if !ipHdr.IsValid(len(written)-writeback.headroom) || ipHdr.TransportProtocol() != header.ICMPv4ProtocolNumber {
+			t.Fatalf("rejection %d is not an ICMP error", index)
+		}
+		icmpHdr := header.ICMPv4(ipHdr.Payload())
+		if icmpHdr.Type() != header.ICMPv4DstUnreachable {
+			t.Fatalf("rejection %d has ICMP type %d, want destination unreachable", index, icmpHdr.Type())
+		}
+	}
+
+	late := buildReturnPacket(destination, source, []byte("late-reply"))
+	if stage.ReturnParsed(late, ForwardFrameMeta{}, nil) {
+		t.Fatal("a late reply was consumed although no named flow may exist")
+	}
+	if stage.ReturnParsed(late, ForwardFrameMeta{user: "alice"}, nil) {
+		t.Fatal("a late reply with named metadata was consumed")
+	}
+	if len(writeback.packets) != 3 {
+		t.Fatalf("the late reply was delivered to a user: writeback now has %d packets", len(writeback.packets))
+	}
+}
+
+// TestReturnParsedNamedUserDoesNotConsumeAnonymousFlow pins the other half of the fail-closed
+// rule: a named return must not fall back to an anonymous flow with the same tuple, and a named
+// fragment must not seed the anonymous fragment table.
+func TestReturnParsedNamedUserDoesNotConsumeAnonymousFlow(t *testing.T) {
+	port := &routedPortStub{}
+	writeback := &routedWriteback{headroom: 9}
+	dispatcher := NewForwardDispatcher(nil, writeback, logger.NOP(), UDPNatOptions{}, 0)
+	t.Cleanup(dispatcher.Close)
+	stage := dispatcher.NewStage(writeback, nil)
+	if dispatcher.natFor(port) == nil {
+		t.Fatal("the routed port was not registered")
+	}
+
+	client := netip.MustParseAddrPort("10.0.0.2:40000")
+	destination := netip.MustParseAddrPort("203.0.113.9:443")
+	request := buildReturnPacket(client, destination, []byte("anonymous-flow"))
+	parsed, ok := parseForwardPacket(request)
+	if !ok {
+		t.Fatal("the test packet did not parse")
+	}
+	verdict := FlowVerdict{
+		Action:      ActionFlow,
+		Port:        port,
+		Destination: netip.MustParseAddrPort("10.0.0.1:443"),
+	}
+	stage.access.Lock()
+	installed := stage.install(parsed.flowKey(), &parsed, request, nil, verdict, dispatcher.now())
+	stage.access.Unlock()
+	if !installed {
+		t.Fatal("the anonymous flow was not installed")
+	}
+	stage.Flush()
+	stage.access.Lock()
+	entry := stage.table[parsed.flowKey()]
+	stage.access.Unlock()
+	if entry == nil || entry.flow == nil {
+		t.Fatal("the anonymous flow is missing from the stage table")
+	}
+	selector := entry.flow.forwardRule.sourcePort
+	portAddress, _ := port.PortAddresses()
+	reply := buildReturnPacket(
+		netip.MustParseAddrPort("10.0.0.1:443"),
+		netip.AddrPortFrom(portAddress, selector),
+		[]byte("anonymous-reply-payload-long-enough-to-fragment"),
+	)
+
+	fragments, fragmented := fragmentIPv4Packet(header.IPv4(reply), 48)
+	if !fragmented || len(fragments) < 2 {
+		t.Fatalf("the test reply did not fragment: %d fragments", len(fragments))
+	}
+	if stage.ReturnParsed(fragments[0], ForwardFrameMeta{user: "alice"}, nil) {
+		t.Fatal("a named first fragment was consumed")
+	}
+	returnPath := dispatcher.routedPort.Load()
+	if returnPath == nil {
+		t.Fatal("the routed return path is missing")
+	}
+	returnPath.fragments.access.Lock()
+	fragmentEntries := len(returnPath.fragments.entries)
+	returnPath.fragments.access.Unlock()
+	if fragmentEntries != 0 {
+		t.Fatalf("a named fragment seeded %d anonymous fragment entries", fragmentEntries)
+	}
+	if stage.ReturnParsed(fragments[1], ForwardFrameMeta{}, nil) {
+		t.Fatal("a later anonymous fragment matched the named fragment's identity")
+	}
+	if len(writeback.packets) != 0 {
+		t.Fatalf("named fragments reached the anonymous writeback: %d packets", len(writeback.packets))
+	}
+
+	if stage.ReturnParsed(reply, ForwardFrameMeta{user: "alice"}, nil) {
+		t.Fatal("a named return consumed the anonymous flow")
+	}
+	if len(writeback.packets) != 0 {
+		t.Fatalf("a named return reached the anonymous writeback: %d packets", len(writeback.packets))
+	}
+	if !stage.ReturnParsed(reply, ForwardFrameMeta{}, nil) {
+		t.Fatal("the anonymous return was not consumed")
+	}
+	if len(writeback.packets) != 1 {
+		t.Fatalf("the anonymous return wrote %d packets, want 1", len(writeback.packets))
+	}
+}

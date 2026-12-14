@@ -121,7 +121,7 @@ func (f *rangeStage) reverseKeyFor(server netip.AddrPort) (flowKey, bool) {
 	nat.access.Lock()
 	defer nat.access.Unlock()
 	for key, mapping := range nat.mappings {
-		return nat.reverseKeyFor(uint8(17), key.portAddress, server, mapping.selector), true
+		return nat.reverseKeyFor(uint8(17), key.portAddress, server, mapping.selector, key.user), true
 	}
 	return flowKey{}, false
 }

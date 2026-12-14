@@ -22,7 +22,9 @@ import (
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip/header/parse"
+	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -323,5 +325,223 @@ func TestGVisorICMPInvalidMarkFallsBackToAnonymous(t *testing.T) {
 	}
 	if judged := bob.judgedUsers(); len(judged) != 1 {
 		t.Fatalf("bob handler calls = %v, want one", judged)
+	}
+}
+
+// gvisorICMPTestPort is a zero-address port so the ICMP forwarder accepts it as a flow port. It
+// records whatever reaches it so a named request that must not be forwarded stays observable.
+type gvisorICMPTestPort struct {
+	access    atomic.Int32
+	forwarded [][]byte
+}
+
+func (p *gvisorICMPTestPort) PortAddresses() (netip.Addr, netip.Addr) {
+	return netip.IPv4Unspecified(), netip.IPv6Unspecified()
+}
+func (p *gvisorICMPTestPort) PortMTU() uint32           { return 1500 }
+func (p *gvisorICMPTestPort) AttachReturn(Return) error { return nil }
+func (p *gvisorICMPTestPort) DetachReturn(Return) error { return nil }
+func (p *gvisorICMPTestPort) WritePackets(packets [][]byte) error {
+	p.access.Add(1)
+	p.forwarded = append(p.forwarded, packets...)
+	return nil
+}
+
+func newGVisorForwardTestStack(t *testing.T) (*stack.Stack, *channel.Endpoint) {
+	t.Helper()
+	endpoint := channel.New(32, 1500, "")
+	ipStack, err := NewGVisorStack(endpoint)
+	if err != nil {
+		t.Fatal("create gVisor test stack: ", err)
+	}
+	t.Cleanup(func() {
+		ipStack.Close()
+		endpoint.Close()
+	})
+	return ipStack, endpoint
+}
+
+func sendGVisorICMPEcho(t *testing.T, forwarder *ICMPForwarder, mark uint32, sequence uint16) {
+	t.Helper()
+	raw := icmpEchoRequest(t,
+		netip.MustParseAddr("172.19.0.2"), netip.MustParseAddr("203.0.113.9"),
+		0x4242, sequence, []byte("ping"))
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(raw),
+		Mark:    mark,
+	})
+	defer pkt.DecRef()
+	if !parse.IPv4(pkt) {
+		t.Fatal("the ICMP test packet did not parse as IPv4")
+	}
+	if _, consumed := pkt.TransportHeader().Consume(header.ICMPv4MinimumSize); !consumed {
+		t.Fatal("the ICMP test packet has no transport header")
+	}
+	id := stack.TransportEndpointID{
+		RemoteAddress: AddressFromAddr(netip.MustParseAddr("172.19.0.2")),
+		LocalAddress:  AddressFromAddr(netip.MustParseAddr("203.0.113.9")),
+	}
+	if !forwarder.HandlePacket(id, pkt) {
+		t.Fatalf("mark %d: HandlePacket did not consume the echo request", mark)
+	}
+}
+
+func gVisorICMPEchoReply(t *testing.T, identifier, sequence uint16, payload []byte) []byte {
+	t.Helper()
+	packet := icmpEchoRequest(t,
+		netip.MustParseAddr("203.0.113.9"), netip.MustParseAddr("172.19.0.2"),
+		identifier, sequence, payload)
+	ipHdr := header.IPv4(packet)
+	icmpHdr := header.ICMPv4(ipHdr.Payload())
+	icmpHdr.SetType(header.ICMPv4EchoReply)
+	icmpHdr.SetCode(0)
+	icmpHdr.SetChecksum(0)
+	icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr[:header.ICMPv4MinimumSize], checksum.Checksum(payload, 0)))
+	return packet
+}
+
+func drainGVisorChannel(endpoint *channel.Endpoint) [][]byte {
+	var packets [][]byte
+	for {
+		pkt := endpoint.Read()
+		if pkt == nil {
+			return packets
+		}
+		view := pkt.ToView()
+		packets = append(packets, append([]byte(nil), view.AsSlice()...))
+		view.Release()
+		pkt.DecRef()
+	}
+}
+
+// TestGVisorICMPNamedFlowIsRejectedAndNotShared is the review's alternating-user case for ICMP:
+// alice and bob send echo requests over the same (addresses, identifier) tuple. The return path
+// can only look that key up without a user, so named mode must be refused, the requests are
+// rejected with an ICMP error, no shared flow is installed, and the late replies are not
+// delivered to either user.
+func TestGVisorICMPNamedFlowIsRejectedAndNotShared(t *testing.T) {
+	ipStack, endpoint := newGVisorForwardTestStack(t)
+	port := &gvisorICMPTestPort{}
+	verdictForFlow := func(string) FlowVerdict {
+		return FlowVerdict{Action: ActionFlow, Port: port}
+	}
+	anonymous := &userDimensionHandler{verdict: verdictForFlow}
+	alice := &userDimensionHandler{verdict: verdictForFlow}
+	bob := &userDimensionHandler{verdict: verdictForFlow}
+	forwarder := NewICMPForwarder(ipStack, anonymous, nil, logger.NOP())
+	forwarder.Users = []GVisorUser{
+		{UserHandler: alice, Name: "alice", Context: context.Background()},
+		{UserHandler: bob, Name: "bob", Context: context.Background()},
+	}
+
+	sendGVisorICMPEcho(t, forwarder, 0, 1) // alice
+	sendGVisorICMPEcho(t, forwarder, 1, 2) // bob, same tuple
+
+	if judged := alice.judgedUsers(); len(judged) != 1 || judged[0] != "alice" {
+		t.Fatalf("alice's calls = %v, want [alice]", judged)
+	}
+	if judged := bob.judgedUsers(); len(judged) != 1 || judged[0] != "bob" {
+		t.Fatalf("bob's calls = %v, want [bob]", judged)
+	}
+	if judged := anonymous.judgedUsers(); len(judged) != 0 {
+		t.Fatalf("named requests were anonymized: anonymous calls = %v", judged)
+	}
+	if port.access.Load() != 0 {
+		t.Fatal("a named ICMP request was forwarded to a port")
+	}
+	forwarder.flowAccess.Lock()
+	flowCount := len(forwarder.flows)
+	forwarder.flowAccess.Unlock()
+	if flowCount != 0 {
+		t.Fatalf("named ICMP requests installed %d shared flows, want 0", flowCount)
+	}
+
+	rejections := 0
+	for _, packet := range drainGVisorChannel(endpoint) {
+		if header.IPVersion(packet) != header.IPv4Version {
+			continue
+		}
+		ipHdr := header.IPv4(packet)
+		if !ipHdr.IsValid(len(packet)) || ipHdr.TransportProtocol() != header.ICMPv4ProtocolNumber {
+			continue
+		}
+		icmpHdr := header.ICMPv4(ipHdr.Payload())
+		if icmpHdr.Type() == header.ICMPv4EchoReply {
+			t.Fatal("a named ICMP request was answered with an echo reply")
+		}
+		if icmpHdr.Type() == header.ICMPv4DstUnreachable {
+			rejections++
+		}
+	}
+	if rejections != 2 {
+		t.Fatalf("named ICMP requests produced %d destination-unreachable errors, want 2", rejections)
+	}
+
+	// The late replies for both requests arrive after both judgments. Neither is consumed by the
+	// return path: there is no flow, and a named one would be refused by lookupFlow as well.
+	replies := [][]byte{
+		gVisorICMPEchoReply(t, 0x4242, 1, []byte("late-alice")),
+		gVisorICMPEchoReply(t, 0x4242, 2, []byte("late-bob")),
+	}
+	if unconsumed := forwarder.returnPath.ReturnPackets(replies); len(unconsumed) != 2 {
+		t.Fatalf("late replies: %d of 2 were consumed, want none", 2-len(unconsumed))
+	}
+	if port.access.Load() != 0 {
+		t.Fatal("a late reply reached a peer port")
+	}
+
+	// Even a named flow inserted behind the installer's back must not receive a reply.
+	forwarder.flowAccess.Lock()
+	forwarder.flows[icmpFlowKey{
+		source:      netip.MustParseAddr("172.19.0.2"),
+		destination: netip.MustParseAddr("203.0.113.9"),
+		identifier:  0x4242,
+	}] = &icmpFlow{mark: 0, port: port, deadline: time.Now().Add(time.Minute)}
+	forwarder.flowAccess.Unlock()
+	if unconsumed := forwarder.returnPath.ReturnPackets(replies[:1]); len(unconsumed) != 1 {
+		t.Fatal("the return path delivered into a named ICMP flow")
+	}
+}
+
+// TestGVisorTCPNamedRequestIsNotAnonymized pins the TCP guard: TCP keeps its anonymous-only delta,
+// but a request whose mark selects a configured user is refused before the anonymous verdict or
+// handler can be consulted. The forwarder is deliberately left incomplete: a refusal must happen
+// before it is touched.
+func TestGVisorTCPNamedRequestIsNotAnonymized(t *testing.T) {
+	anonymous := &userDimensionHandler{verdict: func(string) FlowVerdict {
+		return FlowVerdict{Action: ActionAccept}
+	}}
+	alice := &userDimensionHandler{verdict: func(string) FlowVerdict {
+		return FlowVerdict{Action: ActionAccept}
+	}}
+	dispatcher := NewForwardDispatcher(anonymous, nil, logger.NOP(), UDPNatOptions{}, 0)
+	t.Cleanup(dispatcher.Close)
+	forwarder := &TCPForwarder{
+		Users: []GVisorUser{
+			{UserHandler: alice, Name: "alice", Context: context.Background()},
+		},
+		handler:    anonymous,
+		dispatcher: dispatcher,
+		// forwarder and stack intentionally nil: the named guard must run first.
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("tcp-syn")),
+		Mark:    0, // alice
+	})
+	defer pkt.DecRef()
+	id := stack.TransportEndpointID{
+		RemoteAddress: AddressFromAddr(netip.MustParseAddr("10.0.0.2")),
+		RemotePort:    40000,
+		LocalAddress:  AddressFromAddr(netip.MustParseAddr("203.0.113.9")),
+		LocalPort:     443,
+	}
+	if !forwarder.HandlePacket(id, pkt) {
+		t.Fatal("a named TCP SYN was not consumed fail-closed")
+	}
+	if judged := anonymous.judgedUsers(); len(judged) != 0 {
+		t.Fatalf("the named TCP request reached the anonymous handler: %v", judged)
+	}
+	if judged := alice.judgedUsers(); len(judged) != 0 {
+		t.Fatalf("the named TCP request reached the named handler anonymously: %v", judged)
 	}
 }

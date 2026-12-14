@@ -107,6 +107,7 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 		handler = user
 		userName = user.Name
 	}
+	namedUser := gVisorUserMark(f.Users, pkt.Mark) != gVisorAnonymousUserMark
 	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
 		ipHdr := header.IPv4(pkt.NetworkHeader().Slice())
 		icmpHdr := header.ICMPv4(pkt.TransportHeader().Slice())
@@ -119,8 +120,13 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 			destination: AddrFromAddress(ipHdr.DestinationAddress()),
 			identifier:  identifier,
 		}
-		if f.forwardCached(key, pkt) {
-			return true
+		// The cached-flow return path has no user attribution. Only anonymous traffic may use
+		// it; a named request must be judged by its own handler and must never consume or
+		// replace the anonymous flow (nor have its own flow installed for a later reply).
+		if !namedUser {
+			if f.forwardCached(key, pkt) {
+				return true
+			}
 		}
 		source := netip.AddrPortFrom(key.source, identifier)
 		destination := netip.AddrPortFrom(key.destination, identifier)
@@ -187,8 +193,10 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 			destination: AddrFromAddress(ipHdr.DestinationAddress()),
 			identifier:  identifier,
 		}
-		if f.forwardCached(key, pkt) {
-			return true
+		if !namedUser {
+			if f.forwardCached(key, pkt) {
+				return true
+			}
 		}
 		source := netip.AddrPortFrom(key.source, identifier)
 		destination := netip.AddrPortFrom(key.destination, identifier)
@@ -260,6 +268,11 @@ func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) 
 		if flow.closed.Load() {
 			delete(f.flows, key)
 			loaded = false
+		} else if flow.mark != gVisorAnonymousUserMark {
+			// A named flow must never be served through the userless return cache.
+			delete(f.flows, key)
+			flow.close(FlowCloseReset)
+			loaded = false
 		} else if flow.mark != gVisorUserMark(f.Users, pkt.Mark) {
 			delete(f.flows, key)
 			flow.close(FlowCloseReset)
@@ -281,6 +294,13 @@ func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) 
 }
 
 func (f *ICMPForwarder) installFlow(key icmpFlowKey, verdict FlowVerdict, pkt *stack.PacketBuffer) bool {
+	// An ICMP return carries only addresses and the identifier: it cannot name the user a reply
+	// belongs to. Installing a named flow would put that flow in a userless return table, where
+	// another user's late reply (or a later user of the same key) could reach it. Named mode is
+	// therefore disabled fail-closed; the caller rejects the request.
+	if gVisorUserMark(f.Users, pkt.Mark) != gVisorAnonymousUserMark {
+		return false
+	}
 	port := verdict.Port
 	inet4Address, inet6Address := port.PortAddresses()
 	portAddress := inet4Address
@@ -353,6 +373,13 @@ func (f *ICMPForwarder) lookupFlow(key icmpFlowKey) *icmpFlow {
 	}
 	if flow.closed.Load() {
 		delete(f.flows, key)
+		return nil
+	}
+	if flow.mark != gVisorAnonymousUserMark {
+		// The return path has no user attribution. Refuse to deliver into a named flow rather
+		// than handing a packet to an identity the lookup could not verify.
+		delete(f.flows, key)
+		flow.close(FlowCloseReset)
 		return nil
 	}
 	now := time.Now()

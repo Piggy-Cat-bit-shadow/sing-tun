@@ -357,6 +357,18 @@ func (s *ForwardStage) DispatchParsed(packet []byte, meta ForwardFrameMeta, pars
 	if s == nil || s.dispatcher.closed.Load() {
 		return false
 	}
+	if parsed == nil {
+		return false
+	}
+	// The frame metadata is the authoritative user identity. Normalize the parsed packet to it
+	// (keeping a parsed-only named identity when no metadata was supplied) so a named request can
+	// never enter the table under the anonymous key just because the caller only filled one side.
+	user := meta.user
+	if user == "" {
+		user = parsed.user
+	}
+	meta.user = user
+	parsed.user = user
 	return s.dispatch(packet, parsed, &meta)
 }
 
@@ -367,10 +379,19 @@ func (s *ForwardStage) DispatchParsed(packet []byte, meta ForwardFrameMeta, pars
 // soon as this returns. The copy also carries the headroom ReturnPackets slices by, which is the
 // writeback's own return headroom.
 //
+// Named return packets are refused here: this entry cannot attribute a return to a user, so a
+// named packet must never be classified against the anonymous reverse table (which would silently
+// apply another identity's flow and rewrite). Leaving it unconsumed hands it back to the stack.
+//
 // Nothing is reported for a packet that no routed port is registered for: the stack keeps writing it
 // the way it always has, which is what keeps the feature off by default.
-func (s *ForwardStage) ReturnParsed(packet []byte, _ ForwardFrameMeta, _ *forwardPacket) bool {
+func (s *ForwardStage) ReturnParsed(packet []byte, meta ForwardFrameMeta, parsed *forwardPacket) bool {
 	if s == nil || s.dispatcher == nil {
+		return false
+	}
+	if meta.user != "" || (parsed != nil && parsed.user != "") {
+		// Fail closed: the return classifier has no user in its lookup key, and named flows have
+		// no reliable return attribution. Never fall back to the anonymous flow table.
 		return false
 	}
 	returnPath := s.dispatcher.routedPort.Load()
@@ -627,6 +648,12 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 				s.stageReject(packet, raw, meta)
 				return true
 			}
+			if result == createFlowUnattributable {
+				// The request has no reliable return attribution. Reject it explicitly instead of
+				// installing a flow that a later reply could deliver to the wrong identity.
+				s.stageReject(packet, raw, meta)
+				return true
+			}
 		}
 		s.installAccept(key, packet, verdict, now)
 		return false
@@ -727,11 +754,17 @@ const (
 	createFlowOK createFlowResult = iota
 	createFlowUnsupported
 	createFlowExhausted
+	// createFlowUnattributable is refused because a port NAT has no user in its reverse lookup:
+	// a named flow would share the userless return path, so named mode is disabled instead.
+	createFlowUnattributable
 )
 
 const exhaustedLogInterval = 5 * time.Second
 
 func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*forwardFlow, createFlowResult) {
+	if packet.user != "" {
+		return nil, createFlowUnattributable
+	}
 	var portAddress netip.Addr
 	inet4Address, inet6Address := verdict.Port.PortAddresses()
 	if packet.ipVersion == 6 {
@@ -1348,6 +1381,9 @@ func (r *portReturn) classifyReturn(raw []byte, headroom int, now int64) (return
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardFlow, *rewriteRule) {
 	key := parsed.flowKey()
+	// This lookup has no authenticated user to offer, so it can only ever resolve the anonymous
+	// flow namespace. Named flows are rejected at installation; keeping the explicit empty user
+	// here means even a directly inserted named flow is never matched by a return.
 	key.user = ""
 	flow := r.nat.lookup(key)
 	if flow != nil {

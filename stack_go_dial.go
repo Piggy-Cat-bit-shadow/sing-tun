@@ -22,7 +22,13 @@ const (
 	goEphemeralAttempts = 1024
 )
 
-var errGoInvalidAddress = E.New("go: invalid address")
+var (
+	errGoInvalidAddress = E.New("go: invalid address")
+	// errGoStackNotStarted is returned by every entry point that needs a published engine and
+	// therefore cannot run before Start or after Close. Engine selection must fail here instead of
+	// indexing the empty engines slice.
+	errGoStackNotStarted = E.New("go: stack not started")
+)
 
 func (s *Go) DialTCP(ctx context.Context, source netip.Addr, destination netip.AddrPort) (*GoConn, error) {
 	source = source.Unmap()
@@ -65,6 +71,9 @@ func (s *Go) selectEngine(destination netip.AddrPort) (*goEngine, error) {
 	defer s.access.Unlock()
 	if s.closed.Load() {
 		return nil, net.ErrClosed
+	}
+	if !s.started || len(s.engines) == 0 {
+		return nil, errGoStackNotStarted
 	}
 	return s.engines[maphash.Comparable(s.engines[0].sequenceSeed, destination)%uint64(len(s.engines))], nil
 }

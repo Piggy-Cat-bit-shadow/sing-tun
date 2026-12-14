@@ -26,6 +26,8 @@ const (
 	goGSOMaxSegments = 128
 )
 
+var errGoOpenUDPSession = E.New("go: open UDP session")
+
 type goUDPFrame struct {
 	header  [header.IPv6MinimumSize + header.UDPMinimumSize]byte
 	length  int
@@ -263,9 +265,18 @@ func (s *Go) OpenUDPSession(source netip.AddrPort) error {
 	sourceAddr := M.SocksaddrFromNetIP(source)
 	key := engine.udpNat.sessionKey(sourceAddr, M.Socksaddr{})
 	userData := &goUDPUserData{engine: engine, key: key, ipVersion: goIPVersion(source.Addr())}
-	engine.udpNat.getOrCreate(key, sourceAddr, M.Socksaddr{}, userData, func(conn *UDPNatConn) {
+	_, ok := engine.udpNat.getOrCreate(key, sourceAddr, M.Socksaddr{}, userData, func(conn *UDPNatConn) {
+		if userData.created == nil {
+			// A prepared session without a writer cannot serve packets. Close it so getOrCreate
+			// reports failure instead of this call returning nil with a dead session installed.
+			conn.Close()
+			return
+		}
 		engine.attachUDPSession(conn, userData.created, &FlowVerdict{})
 	})
+	if !ok {
+		return errGoOpenUDPSession
+	}
 	return nil
 }
 

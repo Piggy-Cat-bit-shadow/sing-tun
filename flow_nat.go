@@ -149,15 +149,21 @@ func (n *portNAT) delete(key flowKey, flow *forwardFlow) {
 	shard.access.Unlock()
 }
 
-func (n *portNAT) reverseKeyFor(protocol uint8, portAddress netip.Addr, server netip.AddrPort, selector uint16) flowKey {
+// reverseKeyFor builds the key a peer's reply is matched under. The authenticated user is part of
+// the key so a return lookup performed without user attribution (the only kind portReturn can
+// perform) can never resolve a named user's flow. Named flows are refused before installation;
+// this key keeps that invariant fail-closed even if one is ever inserted directly.
+func (n *portNAT) reverseKeyFor(protocol uint8, portAddress netip.Addr, server netip.AddrPort, selector uint16, user string) flowKey {
 	if isICMPProtocol(protocol) {
 		return flowKey{
+			user:        user,
 			protocol:    protocol,
 			source:      netip.AddrPortFrom(server.Addr(), selector),
 			destination: netip.AddrPortFrom(portAddress, selector),
 		}
 	}
 	return flowKey{
+		user:        user,
 		protocol:    protocol,
 		source:      server,
 		destination: netip.AddrPortFrom(portAddress, selector),
@@ -228,7 +234,7 @@ func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAdd
 	if isUDP {
 		existingMapping = n.mappings[mappingKey]
 		if existingMapping != nil {
-			reverseKey := n.reverseKeyFor(protocol, portAddress, server, existingMapping.selector)
+			reverseKey := n.reverseKeyFor(protocol, portAddress, server, existingMapping.selector, user)
 			if n.insertIfAbsent(reverseKey, nil) {
 				reservation.selectorKey.selector = existingMapping.selector
 				reservation.reverseKey = reverseKey
@@ -242,7 +248,7 @@ func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAdd
 	reserver, hasReserver := portCapability[PortWithSelectorReservation](n.port)
 	claim := func(candidate uint16) bool {
 		selectorKey := natSelectorKey{protocol: protocol, portAddress: portAddress, selector: candidate}
-		reverseKey := n.reverseKeyFor(protocol, portAddress, server, candidate)
+		reverseKey := n.reverseKeyFor(protocol, portAddress, server, candidate, user)
 		entry := n.selectors[selectorKey]
 		if entry != nil {
 			if isUDP || !n.insertIfAbsent(reverseKey, nil) {
@@ -357,6 +363,12 @@ func (n *portNAT) lookupMapping(portAddress netip.Addr, selector uint16, peer ne
 		return nil, nil
 	}
 	mapping := entry.mapping
+	// The return path cannot attribute a packet to a user, so it must only ever consult anonymous
+	// mappings. Named mappings are never installed through the dispatcher; refusing them here
+	// keeps a direct/legacy entry from being handed to a userless return.
+	if mapping.key.user != "" {
+		return nil, nil
+	}
 	switch mapping.key.dispatcher.udpFiltering {
 	case NATFilteringAddressAndPortDependent:
 		return nil, nil

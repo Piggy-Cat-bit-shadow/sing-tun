@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"sync/atomic"
@@ -179,5 +180,75 @@ func TestGoUDPReceiveBudget(t *testing.T) {
 				t.Fatal("receive after draining changed the datagram")
 			}
 		})
+	}
+}
+
+type goOpenUDPSessionHandler struct {
+	Handler
+	connected chan struct{}
+}
+
+func (h *goOpenUDPSessionHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _ M.Socksaddr, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	select {
+	case h.connected <- struct{}{}:
+	default:
+	}
+	_ = conn.Close()
+}
+
+// TestGoOpenUDPSessionFailsClosedWithoutPublishedEngines covers the review's panic and the
+// swallowed creation failure: OpenUDPSession before Start must return an explicit error instead of
+// indexing the empty engine slice, a refused session creation must not be reported as nil, and a
+// closed stack must keep returning net.ErrClosed.
+func TestGoOpenUDPSessionFailsClosedWithoutPublishedEngines(t *testing.T) {
+	device := NewMemoryTun(MemoryTunOptions{MTU: 1500})
+	t.Cleanup(func() { _ = device.Close() })
+	handler := &goOpenUDPSessionHandler{connected: make(chan struct{}, 4)}
+	stack, err := NewGo(StackOptions{
+		Context: context.Background(),
+		Tun:     device,
+		TunOptions: Options{
+			MTU: 1500,
+		},
+		Handler:     handler,
+		Logger:      logger.NOP(),
+		UDPTimeout:  time.Minute,
+		ICMPTimeout: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+
+	source := netip.MustParseAddrPort("198.18.0.2:12345")
+	if err = stack.OpenUDPSession(source); !errors.Is(err, errGoStackNotStarted) {
+		t.Fatalf("OpenUDPSession before Start returned %v, want %v", err, errGoStackNotStarted)
+	}
+
+	if err = stack.Start(); err != nil {
+		t.Fatal("start: ", err)
+	}
+	if err = stack.OpenUDPSession(source); err != nil {
+		t.Fatalf("OpenUDPSession on a started stack: %v", err)
+	}
+	select {
+	case <-handler.connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the opened UDP session never reached the handler")
+	}
+
+	// Force getOrCreate to refuse: a closed NAT must surface as an error, not a nil success.
+	if err = stack.udpNats[0].Close(); err != nil {
+		t.Fatal("close NAT: ", err)
+	}
+	if err = stack.OpenUDPSession(netip.MustParseAddrPort("198.18.0.2:12346")); !errors.Is(err, errGoOpenUDPSession) {
+		t.Fatalf("OpenUDPSession with a closed NAT returned %v, want %v", err, errGoOpenUDPSession)
+	}
+
+	if err = stack.Close(); err != nil {
+		t.Fatal("close: ", err)
+	}
+	if err = stack.OpenUDPSession(netip.MustParseAddrPort("198.18.0.2:12347")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("OpenUDPSession after Close returned %v, want %v", err, net.ErrClosed)
 	}
 }
