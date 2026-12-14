@@ -207,6 +207,19 @@ func (h *reassemblyOrderHandler) snapshot() (judged [][]byte, received [][]byte)
 	return append([][]byte(nil), h.judged...), append([][]byte(nil), h.received...)
 }
 
+// reassemblyOrderFlowHandler records the same judgement payloads as reassemblyOrderHandler, but
+// answers with ActionFlow + Port instead of ActionAccept, so the same reordered input exercises the
+// dispatcher's direct-to-port branch.
+type reassemblyOrderFlowHandler struct {
+	*reassemblyOrderHandler
+	port *routedPortStub
+}
+
+func (h *reassemblyOrderFlowHandler) JudgeFlow(protocol uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
+	h.reassemblyOrderHandler.JudgeFlow(protocol, source, destination, firstPacket)
+	return FlowVerdict{Action: ActionFlow, Port: h.port, Destination: destination}
+}
+
 // waitHandlerPayload waits until the handler has seen want judged payloads and want datagrams.
 func waitHandlerPayload(t *testing.T, handler *reassemblyOrderHandler, wantJudged, wantReceived int) {
 	t.Helper()
@@ -274,6 +287,125 @@ func TestGoReassemblyCompletesOutOfOrderForwardedFragments(t *testing.T) {
 	}
 
 	assertForwardedReply(t, frames[0], payload)
+}
+
+// TestGoReassemblyCompletesOutOfOrderForwardedFragmentsToPort is the ActionFlow + Port control: the
+// same reordered fragments must reassemble into the same complete datagram, but the verdict routes
+// the flow directly to a routed Port instead of accepting it into the Handler. The Port must receive
+// the complete datagram with the flow's forward rewrite applied, and a later packet of the same
+// flow must take the installed flow instead of being judged a second time.
+func TestGoReassemblyCompletesOutOfOrderForwardedFragmentsToPort(t *testing.T) {
+	device, _ := newCapabilityDevice(t, MemoryTunCapabilities{})
+	port := &routedPortStub{}
+	handler := &reassemblyOrderFlowHandler{
+		reassemblyOrderHandler: new(reassemblyOrderHandler),
+		port:                   port,
+	}
+	stack := wakeupTestStack(t, device, handler)
+	if !stack.validateChecksum {
+		t.Fatal("the memory device must enable transport checksum validation for the payload-integrity claim")
+	}
+
+	packet, payload := reassemblyOrderDatagram(t)
+	fragments := fragmentReassemblyOrderDatagram(t, packet)
+
+	reordered := make([][]byte, 0, len(fragments))
+	for index := len(fragments) - 1; index >= 0; index-- {
+		reordered = append(reordered, fragments[index])
+	}
+	if err := device.WaitWritePackets(reordered); err != nil {
+		t.Fatalf("inject the reordered fragments: %v", err)
+	}
+
+	forwarded := waitForRoutedPacket(t, port, "the reassembled datagram")
+	waitHandlerPayload(t, handler.reassemblyOrderHandler, 1, 0)
+	time.Sleep(50 * time.Millisecond)
+	if count := port.packetCount(); count != 1 {
+		t.Fatalf("the routed port received %d packets for one datagram, want 1", count)
+	}
+
+	judged, received := handler.snapshot()
+	if len(judged) != 1 {
+		t.Fatalf("JudgeFlow was called %d times, want 1", len(judged))
+	}
+	if !bytes.Equal(judged[0], payload) {
+		t.Fatalf("JudgeFlow saw %d payload bytes that do not match the original %d-byte payload",
+			len(judged[0]), len(payload))
+	}
+	if len(received) != 0 {
+		t.Fatalf("the handler was handed %d datagrams for a flow routed to a Port, want 0", len(received))
+	}
+
+	// The routed Port is the direct-forward destination: it must have received the complete
+	// reassembled datagram with the flow rewrite applied, keeping the original destination and
+	// routing the source through the port's address.
+	wantLength := header.IPv4MinimumSize + header.UDPMinimumSize + len(payload)
+	if len(forwarded) != wantLength {
+		t.Fatalf("the routed port received %d bytes, want the full %d", len(forwarded), wantLength)
+	}
+	if version := header.IPVersion(forwarded); version != header.IPv4Version {
+		t.Fatalf("the packet forwarded to the port is IPv%d, want IPv4", version)
+	}
+	ipHdr := header.IPv4(forwarded)
+	if int(ipHdr.TotalLength()) != len(forwarded) {
+		t.Fatalf("the forwarded packet declares %d bytes but carries %d", ipHdr.TotalLength(), len(forwarded))
+	}
+	if !ipHdr.IsChecksumValid() {
+		t.Fatal("the forwarded packet has an invalid IPv4 checksum")
+	}
+	if protocol := uint8(ipHdr.TransportProtocol()); protocol != uint8(header.UDPProtocolNumber) {
+		t.Fatalf("the forwarded packet is protocol %d, want UDP", protocol)
+	}
+	if destination := ipHdr.DestinationAddr(); destination != netip.MustParseAddr(reassemblyOrderDestAddress) {
+		t.Fatalf("the forwarded packet goes to %s, want the original destination %s",
+			destination, reassemblyOrderDestAddress)
+	}
+	if source := ipHdr.SourceAddr(); source != netip.MustParseAddr("10.0.0.1") {
+		t.Fatalf("the forwarded packet comes from %s, want the port address 10.0.0.1", source)
+	}
+	udpHdr := header.UDP(ipHdr.Payload())
+	if length := int(udpHdr.Length()); length != header.UDPMinimumSize+len(payload) {
+		t.Fatalf("the forwarded packet declares UDP length %d, want %d",
+			length, header.UDPMinimumSize+len(payload))
+	}
+	if destinationPort := udpHdr.DestinationPort(); destinationPort != reassemblyOrderDestPort {
+		t.Fatalf("the forwarded packet goes to port %d, want the original %d",
+			destinationPort, reassemblyOrderDestPort)
+	}
+	pseudoSum := header.PseudoHeaderChecksum(
+		header.UDPProtocolNumber,
+		ipHdr.SourceAddressSlice(),
+		ipHdr.DestinationAddressSlice(),
+		udpHdr.Length(),
+	)
+	if got := checksum.Checksum(udpHdr[:udpHdr.Length()], pseudoSum); got != 0xffff {
+		t.Fatalf("the forwarded packet has an invalid UDP checksum (folded sum %#x)", got)
+	}
+	if !bytes.Equal(udpHdr.Payload(), payload) {
+		t.Fatalf("the forwarded packet carries %d payload bytes that do not match the original %d-byte payload",
+			len(udpHdr.Payload()), len(payload))
+	}
+
+	// Once the flow is installed, a second datagram of the same flow takes the flow path: the Port
+	// receives it and JudgeFlow is not called again.
+	if err := device.WaitWritePackets([][]byte{packet}); err != nil {
+		t.Fatalf("inject a second datagram for the installed flow: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for port.packetCount() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the routed port received %d packets for two datagrams, want 2", port.packetCount())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if count := port.packetCount(); count != 2 {
+		t.Fatalf("the routed port received %d packets for two datagrams, want 2", count)
+	}
+	if judged, _ := handler.snapshot(); len(judged) != 1 {
+		t.Fatalf("JudgeFlow was called %d times after a second datagram of the installed flow, want 1",
+			len(judged))
+	}
 }
 
 // assertForwardedReply checks the frame the device received: the reply the engine wrote for the
