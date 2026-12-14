@@ -613,7 +613,10 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 					s.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				s.installSimple(key, ActionReject, packet.protocol, now)
+				// No reject entry is cached for this five-tuple. Exhaustion is a property of the port
+				// selector, not of the flow: a cached reject kept answering this key for a whole flow
+				// idle period after allocations were succeeding again for other flows. The packet is
+				// dropped now and the next one re-judges (upstream d9a8db2, final form).
 				s.stageReject(packet, raw, meta)
 				return true
 			}
