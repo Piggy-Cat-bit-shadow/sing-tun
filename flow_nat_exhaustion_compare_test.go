@@ -1,18 +1,17 @@
-// NAT full-range fixture, compared against upstream 587e0212.
+// NAT full-range and expiry fixtures, compared against upstream 587e0212.
 //
-// # What this pins, and what it deliberately does not
+// # What this pins
 //
-// A selector range with no free slot refuses a new flow by contract, and refuses it without
-// disturbing the flow that already owns the selector.
+//  1. A full selector range refuses a new flow, keeps the flow that owns the selector, and does not
+//     cache the refusal (the retry is judged again). That is the half of upstream dc468b4 this fork
+//     carries; the exhaustion-time scan of 57b9a48 was removed upstream and is deliberately not
+//     ported, so no fixture here requires it.
+//  2. After the normal sweep expires a flow, the selector comes back: the next flow installs and its
+//     reverse mapping resolves. The sweep takes `now` as an argument, so the fixture advances it
+//     explicitly instead of waiting out flowSweepInterval (30s) in real time.
 //
-// It deliberately does NOT assert that an expired mapping is reclaimed on the exhaustion path.
-// That was upstream 57b9a48, and upstream removed the exhaustion-triggered scan again in dc468b4:
-// createFlow returns createFlowExhausted there too. Expiry is the sweep's job, not the new flow's,
-// so a fixture that required the third flow to succeed would fail on upstream 587e0212 and this
-// fork alike - it would encode a contract neither tree has.
-//
-// The other half of the upstream pair (`dc468b4`: do not cache a reject entry on exhaustion) is
-// covered by TestExhaustionDoesNotCacheARejectEntry.
+// Synchronisation: the judgement runs on another goroutine, so every wait is a signal from the
+// stage's post-judgement callback, never a poll or a sleep. -race clean is part of the contract.
 
 package tun
 
@@ -25,7 +24,7 @@ import (
 )
 
 // rangePort hands out a fixed number of selectors and always agrees to reserve/release them; the
-// dispatcher's own table decides who holds one, which is what this scenario tests.
+// dispatcher's own table decides who holds one, which is what these scenarios test.
 type rangePort struct {
 	count uint16
 }
@@ -52,85 +51,110 @@ func (p *rangePort) ReserveSelector(protocol uint8, address netip.AddrPort) bool
 
 func (p *rangePort) ReleaseSelector(protocol uint8, address netip.AddrPort) {}
 
-type udpFlowHandler struct {
+type rangeHandler struct {
 	Handler
 
 	port    Port
 	timeout time.Duration
-	judged  int
 }
 
-func (h *udpFlowHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
-	h.judged++
+func (h *rangeHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
 	return FlowVerdict{Action: ActionFlow, Port: h.port, UDPTimeout: h.timeout}
 }
 
-func newNATRangeStage(t *testing.T, handler *udpFlowHandler) *ForwardStage {
+type rangeStage struct {
+	stage  *ForwardStage
+	judged chan struct{}
+}
+
+func newRangeStage(t *testing.T, handler *rangeHandler) *rangeStage {
 	t.Helper()
 	dispatcher := NewForwardDispatcher(handler, &countingWriteback{}, logger.NOP(), UDPNatOptions{}, 0)
 	t.Cleanup(dispatcher.Close)
-	var stage *ForwardStage
-	stage = dispatcher.NewStage(nil, func() {
-		stage.ResumeJudged(func(packet []byte, meta ForwardFrameMeta) {})
+	fixture := &rangeStage{judged: make(chan struct{}, 64)}
+	fixture.stage = dispatcher.NewStage(nil, func() {
+		fixture.stage.ResumeJudged(func(packet []byte, meta ForwardFrameMeta) {})
+		fixture.judged <- struct{}{}
 	})
-	return stage
+	return fixture
 }
 
-// flowPresent reports whether the stage holds an installed flow for this five-tuple.
-func flowPresent(stage *ForwardStage, source, destination netip.AddrPort) bool {
-	key := flowKey{
-		protocol:    17,
-		source:      source,
-		destination: destination,
+// waitJudged waits for one fully applied judgement. The channel send happens after ResumeJudged
+// returns, so everything the stage wrote is visible to the test when this returns.
+func (f *rangeStage) waitJudged(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.judged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the judgement never completed")
 	}
-	stage.access.Lock()
-	defer stage.access.Unlock()
-	entry := stage.table[key]
+}
+
+func (f *rangeStage) dispatch(t *testing.T, source, destination netip.AddrPort, payload string) {
+	t.Helper()
+	if !f.stage.Dispatch(buildReturnPacket(source, destination, []byte(payload))) {
+		t.Fatalf("packet %q was not consumed by the dispatcher", payload)
+	}
+	f.waitJudged(t)
+}
+
+func (f *rangeStage) flowPresent(source, destination netip.AddrPort) bool {
+	key := flowKey{protocol: 17, source: source, destination: destination}
+	f.stage.access.Lock()
+	defer f.stage.access.Unlock()
+	entry := f.stage.table[key]
 	return entry != nil && entry.action == ActionFlow
 }
 
-func waitRangeJudged(t *testing.T, handler *udpFlowHandler, n int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for handler.judged < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d of %d judgements happened", handler.judged, n)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 func TestFullRangeRefusesTheNewFlowAndKeepsTheOldOnes(t *testing.T) {
-	handler := &udpFlowHandler{port: &rangePort{count: 1}, timeout: time.Minute}
-	stage := newNATRangeStage(t, handler)
+	handler := &rangeHandler{port: &rangePort{count: 1}, timeout: time.Minute}
+	fixture := newRangeStage(t, handler)
 	server := netip.MustParseAddrPort("93.184.216.34:53")
 	first := netip.MustParseAddrPort("10.0.0.1:40000")
 	second := netip.MustParseAddrPort("10.0.0.2:40001")
 
-	if !stage.Dispatch(buildReturnPacket(first, server, []byte("a"))) {
-		t.Fatal("the first flow must be consumed")
-	}
-	waitRangeJudged(t, handler, 1)
-	if !flowPresent(stage, first, server) {
+	fixture.dispatch(t, first, server, "a")
+	if !fixture.flowPresent(first, server) {
 		t.Fatal("the first flow did not install, so the scenario never started")
 	}
 
 	// The range holds one selector and that flow is alive: the second flow is refused.
-	if !stage.Dispatch(buildReturnPacket(second, server, []byte("b"))) {
-		t.Fatal("the refused packet must still be consumed by the dispatcher")
-	}
-	waitRangeJudged(t, handler, 2)
-	time.Sleep(20 * time.Millisecond)
-	if flowPresent(stage, second, server) {
+	fixture.dispatch(t, second, server, "b")
+	if fixture.flowPresent(second, server) {
 		t.Fatal("a full range still installed the second flow, so the one-selector limit is not enforced")
 	}
-	if !flowPresent(stage, first, server) {
+	if !fixture.flowPresent(first, server) {
 		t.Fatal("refusing the new flow dropped the established one")
 	}
 
 	// The refusal is not cached: the next packet of the refused five-tuple is judged again.
-	if !stage.Dispatch(buildReturnPacket(second, server, []byte("b2"))) {
-		t.Fatal("the retry must still reach the dispatcher")
+	fixture.dispatch(t, second, server, "b2")
+	if fixture.flowPresent(second, server) {
+		t.Fatal("the retry installed a flow while the range was still full")
 	}
-	waitRangeJudged(t, handler, 3)
+}
+
+func TestExpiredFlowReturnsItsSelectorToTheNextFlow(t *testing.T) {
+	handler := &rangeHandler{port: &rangePort{count: 1}, timeout: time.Millisecond}
+	fixture := newRangeStage(t, handler)
+	server := netip.MustParseAddrPort("93.184.216.34:53")
+	first := netip.MustParseAddrPort("10.0.0.1:40000")
+	second := netip.MustParseAddrPort("10.0.0.2:40001")
+
+	fixture.dispatch(t, first, server, "a")
+	if !fixture.flowPresent(first, server) {
+		t.Fatal("the first flow did not install, so the scenario never started")
+	}
+
+	// Advance the stage's clock past the flow's idle deadline and run the normal sweep. sweep takes
+	// `now`, so no real 30s wait is needed.
+	fixture.stage.sweep(fixture.stage.dispatcher.now() + int64(time.Minute))
+	if fixture.flowPresent(first, server) {
+		t.Fatal("the sweep kept an idle-expired flow, so its selector was never released")
+	}
+
+	fixture.dispatch(t, second, server, "b")
+	if !fixture.flowPresent(second, server) {
+		t.Fatal("the selector never came back: the next flow was refused after the sweep")
+	}
 }
