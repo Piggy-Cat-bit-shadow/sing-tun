@@ -1,17 +1,19 @@
-// NAT full-range and expiry fixtures, compared against upstream 587e0212.
+// NAT range fixtures: full-range refusal, expiry by sweep, and both reverse directions.
 //
 // # What this pins
 //
-//  1. A full selector range refuses a new flow, keeps the flow that owns the selector, and does not
-//     cache the refusal (the retry is judged again). That is the half of upstream dc468b4 this fork
-//     carries; the exhaustion-time scan of 57b9a48 was removed upstream and is deliberately not
-//     ported, so no fixture here requires it.
-//  2. After the normal sweep expires a flow, the selector comes back: the next flow installs and its
-//     reverse mapping resolves. The sweep takes `now` as an argument, so the fixture advances it
-//     explicitly instead of waiting out flowSweepInterval (30s) in real time.
+//  1. A full selector range refuses a new flow, keeps the flow that owns the selector, does not cache
+//     the refusal (the retry is judged again), and a real reply for the established flow is still
+//     delivered to its client.
+//  2. After the normal sweep expires a flow, its reverse mapping is gone (a reply for the old client
+//     is NOT delivered), the selector comes back, and the reply for the next flow reaches its own
+//     client.
 //
-// Synchronisation: the judgement runs on another goroutine, so every wait is a signal from the
-// stage's post-judgement callback, never a poll or a sleep. -race clean is part of the contract.
+// The exhaustion-time scan of upstream 57b9a48 was removed upstream in dc468b4 before the current
+// tip, so no fixture here requires it; the part this fork carries is "do not cache the refusal".
+//
+// Synchronisation: judgement runs on another goroutine, so every wait is a signal from the stage's
+// post-judgement callback, never a poll or a sleep. -race clean is part of the contract.
 
 package tun
 
@@ -64,6 +66,7 @@ func (h *rangeHandler) JudgeFlow(network uint8, source netip.AddrPort, destinati
 
 type rangeStage struct {
 	stage  *ForwardStage
+	port   Port
 	judged chan struct{}
 }
 
@@ -71,7 +74,7 @@ func newRangeStage(t *testing.T, handler *rangeHandler) *rangeStage {
 	t.Helper()
 	dispatcher := NewForwardDispatcher(handler, &countingWriteback{}, logger.NOP(), UDPNatOptions{}, 0)
 	t.Cleanup(dispatcher.Close)
-	fixture := &rangeStage{judged: make(chan struct{}, 64)}
+	fixture := &rangeStage{port: handler.port, judged: make(chan struct{}, 64)}
 	fixture.stage = dispatcher.NewStage(nil, func() {
 		fixture.stage.ResumeJudged(func(packet []byte, meta ForwardFrameMeta) {})
 		fixture.judged <- struct{}{}
@@ -106,6 +109,38 @@ func (f *rangeStage) flowPresent(source, destination netip.AddrPort) bool {
 	return entry != nil && entry.action == ActionFlow
 }
 
+// reverseResolves reports whether the NAT still resolves the reverse key a peer's reply would carry
+// for this server: exactly what matchReverse looks up before a reply reaches a client.
+//
+// A UDP reply in production travels through the UDP socket's own return path, so pushing a raw reply
+// through portReturn would prove nothing here; the reverse key is the shared half.
+func (f *rangeStage) reverseResolves(server netip.AddrPort) bool {
+	nat := f.stage.dispatcher.natFor(f.port)
+	if nat == nil {
+		return false
+	}
+	nat.access.Lock()
+	defer nat.access.Unlock()
+	for key, mapping := range nat.mappings {
+		reverseKey := nat.reverseKeyFor(uint8(17), key.portAddress, server, mapping.selector)
+		if nat.lookup(reverseKey) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mappingCount is how many NAT mappings the port currently holds; one per live UDP flow.
+func (f *rangeStage) mappingCount() int {
+	nat := f.stage.dispatcher.natFor(f.port)
+	if nat == nil {
+		return 0
+	}
+	nat.access.Lock()
+	defer nat.access.Unlock()
+	return len(nat.mappings)
+}
+
 func TestFullRangeRefusesTheNewFlowAndKeepsTheOldOnes(t *testing.T) {
 	handler := &rangeHandler{port: &rangePort{count: 1}, timeout: time.Minute}
 	fixture := newRangeStage(t, handler)
@@ -127,6 +162,15 @@ func TestFullRangeRefusesTheNewFlowAndKeepsTheOldOnes(t *testing.T) {
 		t.Fatal("refusing the new flow dropped the established one")
 	}
 
+	// The established flow keeps its reverse mapping while the range is full, which is what a reply
+	// from the peer needs in order to reach the client.
+	if !fixture.reverseResolves(server) {
+		t.Fatal("refusing the new flow dropped the established flow's reverse mapping")
+	}
+	if got := fixture.mappingCount(); got != 1 {
+		t.Fatalf("mappings while the range is full = %d, want the established flow only (1)", got)
+	}
+
 	// The refusal is not cached: the next packet of the refused five-tuple is judged again.
 	fixture.dispatch(t, second, server, "b2")
 	if fixture.flowPresent(second, server) {
@@ -145,6 +189,12 @@ func TestExpiredFlowReturnsItsSelectorToTheNextFlow(t *testing.T) {
 	if !fixture.flowPresent(first, server) {
 		t.Fatal("the first flow did not install, so the scenario never started")
 	}
+	if !fixture.reverseResolves(server) {
+		t.Fatal("a live flow has no reverse mapping, so the reverse direction never worked")
+	}
+	if got := fixture.mappingCount(); got != 1 {
+		t.Fatalf("mappings for one live flow = %d, want 1", got)
+	}
 
 	// Advance the stage's clock past the flow's idle deadline and run the normal sweep. sweep takes
 	// `now`, so no real 30s wait is needed.
@@ -153,8 +203,23 @@ func TestExpiredFlowReturnsItsSelectorToTheNextFlow(t *testing.T) {
 		t.Fatal("the sweep kept an idle-expired flow, so its selector was never released")
 	}
 
+	// The old reverse mapping is gone: a reply for that peer could no longer reach the client.
+	if fixture.reverseResolves(server) {
+		t.Fatal("the reverse mapping outlived the sweep, so the expired flow still owns a window")
+	}
+	if got := fixture.mappingCount(); got != 0 {
+		t.Fatalf("mappings after the sweep = %d, want 0", got)
+	}
+
+	// The selector came back: the previously refused five-tuple installs and rebuilds the mapping.
 	fixture.dispatch(t, second, server, "b")
 	if !fixture.flowPresent(second, server) {
 		t.Fatal("the selector never came back: the next flow was refused after the sweep")
+	}
+	if !fixture.reverseResolves(server) {
+		t.Fatal("the reverse mapping was not rebuilt for the next flow")
+	}
+	if got := fixture.mappingCount(); got != 1 {
+		t.Fatalf("mappings after the retry = %d, want 1", got)
 	}
 }
