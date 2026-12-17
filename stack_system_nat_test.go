@@ -214,7 +214,7 @@ func TestTCPNatSweepDoesNotResurrectOrDoubleRelease(t *testing.T) {
 // TestTCPNatRebuildsItsMapAfterASessionBurstExpires pins the upstream fix (SagerNet/sing-tun
 // 593170afb231): deleting every entry leaves the Go map's buckets allocated, so a NAT that once held
 // thousands of sessions kept that memory for the life of the process. The fix tracks the peak and
-// rebuilds both maps once the last session is gone and the peak crossed tcpNatShrinkThreshold.
+// rebuilds both maps once they have drained to a quarter of it, while live sessions may remain.
 //
 // The observable is the map identity: with the old code the same map objects remain (emptied but
 // still holding their buckets), with the fix they are replaced. A first Lookup after the shrink has

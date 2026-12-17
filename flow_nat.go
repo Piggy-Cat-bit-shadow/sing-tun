@@ -31,7 +31,9 @@ type portNAT struct {
 
 	access         sync.RWMutex
 	selectors      map[natSelectorKey]*natSelector
+	selectorsPeak  int
 	mappings       map[natMappingKey]*natMapping
+	mappingsPeak   int
 	counter        uint32
 	mappingCounter uint32
 }
@@ -39,6 +41,7 @@ type portNAT struct {
 type natShard struct {
 	access sync.RWMutex
 	flows  map[flowKey]*forwardFlow
+	peak   int
 }
 
 type natSelectorKey struct {
@@ -130,6 +133,9 @@ func (n *portNAT) insertIfAbsent(key flowKey, flow *forwardFlow) bool {
 		return false
 	}
 	shard.flows[key] = flow
+	if len(shard.flows) > shard.peak {
+		shard.peak = len(shard.flows)
+	}
 	return true
 }
 
@@ -137,6 +143,9 @@ func (n *portNAT) replace(key flowKey, flow *forwardFlow) {
 	shard := n.shard(key)
 	shard.access.Lock()
 	shard.flows[key] = flow
+	if len(shard.flows) > shard.peak {
+		shard.peak = len(shard.flows)
+	}
 	shard.access.Unlock()
 }
 
@@ -145,6 +154,14 @@ func (n *portNAT) delete(key flowKey, flow *forwardFlow) {
 	shard.access.Lock()
 	if shard.flows[key] == flow {
 		delete(shard.flows, key)
+		if shard.peak > mapShrinkThreshold && len(shard.flows) <= shard.peak/mapShrinkRatio {
+			flows := make(map[flowKey]*forwardFlow, len(shard.flows))
+			for remainingKey, remainingFlow := range shard.flows {
+				flows[remainingKey] = remainingFlow
+			}
+			shard.flows = flows
+			shard.peak = len(flows)
+		}
 	}
 	shard.access.Unlock()
 }
@@ -267,6 +284,9 @@ func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAdd
 				return false
 			}
 			n.selectors[selectorKey] = &natSelector{references: 1}
+			if len(n.selectors) > n.selectorsPeak {
+				n.selectorsPeak = len(n.selectors)
+			}
 		}
 		reservation.selectorKey = selectorKey
 		reservation.reverseKey = reverseKey
@@ -294,6 +314,9 @@ func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAdd
 			},
 		}
 		n.mappings[mappingKey] = reservation.mapping
+		if len(n.mappings) > n.mappingsPeak {
+			n.mappingsPeak = len(n.mappings)
+		}
 		n.selectors[reservation.selectorKey].mapping = reservation.mapping
 	}
 	return reservation, true
@@ -335,8 +358,24 @@ func (n *portNAT) release(flow *forwardFlow) {
 		return
 	}
 	delete(n.selectors, flow.selectorKey)
+	if n.selectorsPeak > mapShrinkThreshold && len(n.selectors) <= n.selectorsPeak/mapShrinkRatio {
+		selectors := make(map[natSelectorKey]*natSelector, len(n.selectors))
+		for key, selector := range n.selectors {
+			selectors[key] = selector
+		}
+		n.selectors = selectors
+		n.selectorsPeak = len(selectors)
+	}
 	if mapping != nil {
 		delete(n.mappings, mapping.key)
+		if n.mappingsPeak > mapShrinkThreshold && len(n.mappings) <= n.mappingsPeak/mapShrinkRatio {
+			mappings := make(map[natMappingKey]*natMapping, len(n.mappings))
+			for key, existing := range n.mappings {
+				mappings[key] = existing
+			}
+			n.mappings = mappings
+			n.mappingsPeak = len(mappings)
+		}
 	}
 	reserver, hasReserver := portCapability[PortWithSelectorReservation](n.port)
 	if hasReserver {

@@ -46,6 +46,14 @@ const (
 	flowTableRebuildFloor = 1024
 	flowTableRebuildRatio = 4
 
+	// mapShrinkThreshold and mapShrinkRatio are the shared high-water hysteresis for the
+	// dispatcher-owned tables that are not per-stage flow tables: the system TCP NAT tables and
+	// the forward/reverse NAT tables. Rebuilding only after a map has drained to a quarter of its
+	// peak reclaims the bucket array after a burst without turning steady-state deletes into a
+	// copy of every remaining entry.
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
+
 	// flowHoldCapacity bounds the packets (and therefore the judgements) a stage may park while a
 	// flow is being judged, and flowHoldPerFlow bounds what one flow may park. A slow JudgeFlow
 	// must not be able to grow the stage without bound, so packets beyond the bound are dropped
