@@ -79,6 +79,7 @@ type ForwardFrameMeta struct {
 	checksumStart  uint16
 	checksumOffset uint16
 	gsoType        uint8
+	forwarded      bool
 	gsoSize        uint16
 }
 
@@ -182,6 +183,7 @@ type ForwardDispatcher struct {
 	epoch        time.Time
 	handler      Handler
 	writeback    ForwardWriteback
+	mtu          uint32
 	logger       logger.Logger
 	udpTimeout   time.Duration
 	udpMapping   NATMapping
@@ -626,10 +628,7 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 		if entryExpired(existing, now) {
 			s.removeEntry(key, existing, FlowCloseTimeout)
 		} else {
-			handled, remove := s.handleHit(existing, packet, raw, now, meta)
-			if remove {
-				s.removeEntry(key, existing, FlowCloseReset)
-			}
+			handled, _ := s.handleHit(existing, packet, raw, now, meta)
 			return handled
 		}
 	}
@@ -783,10 +782,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if !portAddress.IsValid() {
 		return nil, createFlowUnsupported
 	}
-	effectiveMTU := verdict.Port.PortMTU()
-	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
-		return nil, createFlowUnsupported
-	}
 	isICMP := isICMPProtocol(packet.protocol)
 	clientDestinationAddress := packet.destination.Addr()
 	clientDestinationPort := packet.destination.Port()
@@ -800,6 +795,22 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	}
 	if verdict.Destination.Port() != 0 && !isICMP {
 		serverPort = verdict.Destination.Port()
+	}
+	clientMTU := s.dispatcher.mtu
+	if link, ok := s.writeback.(PortWithPathMTU); ok {
+		clientMTU = link.PathMTU(packet.source.Addr())
+	}
+	var effectiveMTU uint32
+	if link, ok := portCapability[PortWithPathMTU](verdict.Port); ok {
+		effectiveMTU = link.PathMTU(serverAddress)
+	} else {
+		effectiveMTU = verdict.Port.PortMTU()
+	}
+	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
+		effectiveMTU = clientMTU
+	}
+	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
+		return nil, createFlowUnsupported
 	}
 	nat := s.dispatcher.natFor(verdict.Port)
 	if nat == nil {
@@ -906,31 +917,8 @@ func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, r
 			}
 		}
 	}
-	if effectiveMTU != 0 && uint32(len(raw)) > effectiveMTU {
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			if flow.tracker != nil {
-				flow.tracker.CountForward(len(raw))
-			}
-			rewriteForward(flow, packet)
-			s.resegmentTCP(flow, packet, raw, effectiveMTU)
-			return
-		}
-		if packet.ipVersion == 4 {
-			ipHdr := header.IPv4(packet.network)
-			if ipHdr.Flags()&header.IPv4FlagDontFragment == 0 {
-				if flow.tracker != nil {
-					flow.tracker.CountForward(len(raw))
-				}
-				rewriteForward(flow, packet)
-				fragments, ok := fragmentIPv4Packet(ipHdr, flow.effectiveMTU)
-				if ok {
-					for _, fragment := range fragments {
-						s.stagePort(flow.nat, fragment)
-					}
-				}
-				return
-			}
-		}
+	split := packet.splitForMTU(effectiveMTU, false)
+	if split.kind == splitTooBig {
 		s.writebackBatch = append(s.writebackBatch, buildICMPError(packet, ICMPErrorPacketTooBig, flow.effectiveMTU, s.writeback.ReturnHeadroom()))
 		return
 	}
@@ -938,13 +926,25 @@ func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, r
 		flow.tracker.CountForward(len(raw))
 	}
 	rewriteForward(flow, packet)
-	// A PacketBufferPort takes ownership of a headroomed buffer, so the packet is copied exactly
-	// once (into that buffer) instead of into the stage and then again into the port's own buffer.
-	if !s.stagePortBuffer(flow.nat, raw) {
-		if meta != nil {
-			raw = s.copyForStage(raw)
+	switch split.kind {
+	case splitTCP:
+		s.resegmentTCP(flow, packet, raw, effectiveMTU)
+	case splitIPv4:
+		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU)
+		if ok {
+			for _, fragment := range fragments {
+				s.stagePort(flow.nat, fragment)
+			}
 		}
-		s.stagePort(flow.nat, raw)
+	default:
+		// A PacketBufferPort takes ownership of a headroomed buffer, so the packet is copied exactly
+		// once (into that buffer) instead of into the stage and then again into the port's own buffer.
+		if !s.stagePortBuffer(flow.nat, raw) {
+			if meta != nil {
+				raw = s.copyForStage(raw)
+			}
+			s.stagePort(flow.nat, raw)
+		}
 	}
 }
 

@@ -504,6 +504,10 @@ func (o *goLinuxIO) mtu() int {
 	return o.device.stack.mtu
 }
 
+func (o *goLinuxIO) pathMTU(destination netip.Addr) int {
+	return o.mtu()
+}
+
 func (o *goLinuxIO) supportsSockets() bool {
 	return true
 }
@@ -555,7 +559,7 @@ func (o *goLinuxIO) close() error {
 }
 
 func (o *goLinuxIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
-	return o.writePacket(packet, meta)
+	return o.device.stack.writeDeviceDatagram(o, packet, meta)
 }
 
 func (o *goLinuxIO) transmitBacklogBelowBatch(conn *GoConn) bool {

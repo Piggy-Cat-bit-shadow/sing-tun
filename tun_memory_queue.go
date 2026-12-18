@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 )
@@ -11,6 +12,7 @@ import (
 type OutboundQueue struct {
 	tun        *MemoryTun
 	handler    func(packets []*buf.Buffer)
+	pathMTU    atomic.Uint32
 	access     sync.Mutex
 	control    goPacketRing
 	datagram   goPacketRing
@@ -59,26 +61,97 @@ func (t *MemoryTun) unregisterOutboundQueue(queue *OutboundQueue) {
 	t.queuesAccess.Unlock()
 }
 
-func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
-	q.access.Lock()
-	if q.closed.Load() || q.tun.closed.Load() {
-		q.access.Unlock()
-		buf.ReleaseMulti(buffers)
-		return
+func (q *OutboundQueue) SetMTU(mtu uint32) {
+	q.pathMTU.Store(mtu)
+}
+
+func (q *OutboundQueue) mtu() int {
+	deviceMTU := q.tun.MTU()
+	if pathMTU := q.pathMTU.Load(); pathMTU != 0 {
+		return min(deviceMTU, int(pathMTU))
 	}
-	wasEmpty := q.emptyLocked()
+	return deviceMTU
+}
+
+func (t *MemoryTun) segmentForMTU(packet []byte, mtu int, local bool) ([][]byte, bool) {
+	parsed, ok := parseForwardPacket(packet)
+	if !ok {
+		return nil, true
+	}
+	if parsed.ipVersion == 6 && !local && t.isLocalAddress != nil {
+		local = t.isLocalAddress(parsed.source.Addr())
+	}
+	split := parsed.splitForMTU(uint32(mtu), local)
+	switch split.kind {
+	case splitTCP:
+		return goSegmentPacket(packet, ForwardFrameMeta{
+			gsoType:        goGSOType(parsed.ipVersion),
+			gsoSize:        uint16(split.segmentSize),
+			checksumStart:  uint16(len(packet) - len(parsed.transport)),
+			checksumOffset: header.TCPChecksumOffset,
+		})
+	case splitIPv4:
+		ip := header.IPv4(packet)
+		if local && !parsed.fragment {
+			ip.SetID(uint16(t.fragmentID.Add(1)))
+		}
+		return fragmentIPv4Packet(ip, uint32(mtu))
+	case splitIPv6:
+		return fragmentIPv6Packet(header.IPv6(packet), uint32(mtu), t.fragmentID.Add(1))
+	default:
+		return nil, true
+	}
+}
+
+func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
+	mtu := q.mtu()
+	pending := buffers[:0]
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		q.access.Lock()
+		if q.closed.Load() || q.tun.closed.Load() {
+			q.access.Unlock()
+			buf.ReleaseMulti(pending)
+			pending = pending[:0]
+			return
+		}
+		wasEmpty := q.emptyLocked()
+		for _, buffer := range pending {
+			if buffer.IsEmpty() || q.datagram.full() || !q.reserveBytesLocked(buffer) {
+				buffer.Release()
+				continue
+			}
+			q.pushLocked(&q.datagram, buffer, nil, 0)
+		}
+		notify := wasEmpty && !q.emptyLocked()
+		q.access.Unlock()
+		pending = pending[:0]
+		if notify {
+			q.readerWake.notify()
+		}
+	}
 	for _, buffer := range buffers {
-		if buffer.IsEmpty() || q.datagram.full() || !q.reserveBytesLocked(buffer) {
+		if buffer.IsEmpty() {
 			buffer.Release()
 			continue
 		}
-		q.pushLocked(&q.datagram, buffer, nil, 0)
+		if buffer.Len() > mtu {
+			fragments, ok := q.tun.segmentForMTU(buffer.Bytes(), mtu, false)
+			if !ok {
+				buffer.Release()
+				continue
+			}
+			if fragments != nil {
+				flush()
+				_ = q.enqueue(buffer, fragments, goOutboundDatagram, nil, 0)
+				continue
+			}
+		}
+		pending = append(pending, buffer)
 	}
-	notify := wasEmpty && !q.emptyLocked()
-	q.access.Unlock()
-	if notify {
-		q.readerWake.notify()
-	}
+	flush()
 }
 
 func (q *OutboundQueue) Close() error {

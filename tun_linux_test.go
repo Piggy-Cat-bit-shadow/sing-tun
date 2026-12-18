@@ -59,19 +59,19 @@ func TestNextIPv6RulePriorityStaysAboveOwnedRedirectRules(t *testing.T) {
 func TestRoutesAddDefaultIPv6RouteWithoutAutoRoute(t *testing.T) {
 	tun := testNativeTun("tun0", 1000, netip.MustParsePrefix("fdfe:dcba:9876::1/64"), false)
 	link := &testTunLink{attrs: netlink.LinkAttrs{Index: 7}}
-	routes, err := tun.routes(link)
+	routes, err := tun.options.routes(link)
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := 0
 	for _, route := range routes {
-		if route.Table != 1000 {
-			t.Fatalf("route %v is in table %d, want 1000", route.Dst, route.Table)
+		if route.table != 1000 {
+			t.Fatalf("route %v is in table %d, want 1000", route.destination, route.table)
 		}
-		if route.LinkIndex != 7 {
-			t.Fatalf("route %v has link index %d, want 7", route.Dst, route.LinkIndex)
+		if route.linkIndex != 7 {
+			t.Fatalf("route %v has link index %d, want 7", route.destination, route.linkIndex)
 		}
-		if route.Dst != nil && route.Dst.String() == "::/0" {
+		if route.destination == netip.MustParsePrefix("::/0") {
 			found++
 		}
 	}
@@ -83,11 +83,11 @@ func TestRoutesAddDefaultIPv6RouteWithoutAutoRoute(t *testing.T) {
 func TestRoutesKeepExplicitIPv6RouteAddress(t *testing.T) {
 	tun := testNativeTun("tun0", 1000, netip.MustParsePrefix("fdfe:dcba:9876::1/64"), false)
 	tun.options.Inet6RouteAddress = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
-	routes, err := tun.routes(&testTunLink{attrs: netlink.LinkAttrs{Index: 7}})
+	routes, err := tun.options.routes(&testTunLink{attrs: netlink.LinkAttrs{Index: 7}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(routes) != 1 || routes[0].Dst.String() != "2001:db8::/32" {
+	if len(routes) != 1 || routes[0].destination.String() != "2001:db8::/32" {
 		t.Fatalf("explicit route address changed: %v", routes)
 	}
 }
@@ -121,16 +121,16 @@ func TestTwoTunInstancesKeepSeparateRuleAndRouteTables(t *testing.T) {
 	}
 
 	for _, tun := range []*NativeTun{first, second} {
-		routes, err := tun.routes(&testTunLink{attrs: netlink.LinkAttrs{Index: 7}})
+		routes, err := tun.options.routes(&testTunLink{attrs: netlink.LinkAttrs{Index: 7}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		hasDefault := false
 		for _, route := range routes {
-			if route.Table != tun.options.IPRoute2TableIndex {
-				t.Fatalf("%s route in table %d, want %d", tun.options.Name, route.Table, tun.options.IPRoute2TableIndex)
+			if route.table != tun.options.IPRoute2TableIndex {
+				t.Fatalf("%s route in table %d, want %d", tun.options.Name, route.table, tun.options.IPRoute2TableIndex)
 			}
-			if route.Dst != nil && route.Dst.String() == "::/0" {
+			if route.destination == netip.MustParsePrefix("::/0") {
 				hasDefault = true
 			}
 		}

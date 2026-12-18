@@ -1,9 +1,11 @@
 package tun
 
 import (
+	"net/netip"
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -108,6 +110,7 @@ type goPlatformIO interface {
 	releaseReadBuffers()
 	flush()
 	mtu() int
+	pathMTU(destination netip.Addr) int
 	supportsSockets() bool
 	transmitPrefix() int
 	transmitChecksumOffload() bool
@@ -118,8 +121,28 @@ type goPlatformIO interface {
 	close() error
 }
 
+func (s *Go) writeDeviceDatagram(platformIO goPlatformIO, packet []byte, meta ForwardFrameMeta) error {
+	if len(packet) <= s.mtu {
+		return platformIO.writePacket(packet, meta)
+	}
+	meta.completeChecksum(packet)
+	fragments, ok := goFragmentPacket(&s.fragmentIdentification, packet, s.mtu)
+	if !ok {
+		return errGoFrameDropped
+	}
+	var writeErr error
+	for _, fragment := range fragments {
+		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writePacket(fragment, ForwardFrameMeta{})))
+	}
+	return writeErr
+}
+
 type goWriteback struct {
 	platformIO goPlatformIO
+}
+
+func (w *goWriteback) PathMTU(destination netip.Addr) uint32 {
+	return uint32(w.platformIO.pathMTU(destination))
 }
 
 func (w *goWriteback) ReturnHeadroom() int {
@@ -130,9 +153,20 @@ func (w *goWriteback) WriteReturnPackets(packets [][]byte) error {
 	prefix := w.platformIO.transmitPrefix()
 	var writeErr error
 	for _, packet := range packets {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeDatagram(packet[prefix:], ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeDatagram(packet[prefix:], ForwardFrameMeta{forwarded: true})))
 	}
 	return writeErr
+}
+
+func (m *ForwardFrameMeta) segmentHeaderLength(headers []byte) uint16 {
+	switch m.gsoType {
+	case goGSONone:
+		return 0
+	case goUDPGSOType:
+		return m.checksumStart + header.UDPMinimumSize
+	default:
+		return m.checksumStart + uint16(header.TCP(headers[m.checksumStart:]).DataOffset())
+	}
 }
 
 func goIgnoreDropped(err error) error {

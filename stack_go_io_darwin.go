@@ -2,6 +2,7 @@ package tun
 
 import (
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -485,7 +486,7 @@ func (o *goDarwinIO) writeUnbatchedLocked(frame [][]byte) error {
 }
 
 func (o *goDarwinIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
-	return o.writePacket(packet, meta)
+	return o.stack.writeDeviceDatagram(o, packet, meta)
 }
 
 func (o *goDarwinIO) transmitBacklogBelowBatch(conn *GoConn) bool {
@@ -778,6 +779,10 @@ func (o *goDarwinIO) transmitChecksumOffload() bool {
 
 func (o *goDarwinIO) mtu() int {
 	return o.stack.mtu
+}
+
+func (o *goDarwinIO) pathMTU(destination netip.Addr) int {
+	return o.mtu()
 }
 
 func (o *goDarwinIO) supportsSockets() bool {

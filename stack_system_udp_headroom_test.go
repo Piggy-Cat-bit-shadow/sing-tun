@@ -30,10 +30,10 @@ func (t *headroomRecordingTun) Write(packet []byte) (int, error) {
 	return len(packet), nil
 }
 
-func (t *headroomRecordingTun) Name() (string, error)                       { return "headroom-record", nil }
-func (t *headroomRecordingTun) Start() error                                { return nil }
-func (t *headroomRecordingTun) Close() error                                { return nil }
-func (t *headroomRecordingTun) UpdateRouteOptions(tunOptions Options) error { return nil }
+func (t *headroomRecordingTun) Name() (string, error)                  { return "headroom-record", nil }
+func (t *headroomRecordingTun) Start() error                           { return nil }
+func (t *headroomRecordingTun) Close() error                           { return nil }
+func (t *headroomRecordingTun) UpdateOptions(tunOptions Options) error { return nil }
 
 func TestSystemUDPWriterCopiesWhenTheBufferHasNoHeadroom(t *testing.T) {
 	client := M.SocksaddrFrom(netip.MustParseAddr("10.7.0.2"), 40000)

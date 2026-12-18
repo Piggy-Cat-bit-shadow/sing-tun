@@ -80,9 +80,9 @@ func (f *packetTunFake) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (f *packetTunFake) Name() (string, error)            { return "fake", nil }
-func (f *packetTunFake) Start() error                     { return nil }
-func (f *packetTunFake) UpdateRouteOptions(Options) error { return nil }
+func (f *packetTunFake) Name() (string, error)       { return "fake", nil }
+func (f *packetTunFake) Start() error                { return nil }
+func (f *packetTunFake) UpdateOptions(Options) error { return nil }
 func (f *packetTunFake) written() [][]byte {
 	f.access.Lock()
 	defer f.access.Unlock()

@@ -2,6 +2,7 @@ package tun
 
 import (
 	"math"
+	"net/netip"
 	"os"
 	"sync/atomic"
 	"time"
@@ -262,16 +263,7 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 	for _, segment := range segments {
 		common.Must1(packet.Write(segment))
 	}
-	// The device header is written now, while the segmentation facts are still in hand: a
-	// bytes-only callback has no other way to learn them.
-	o.tun.encodeDeviceHeader(packet, meta)
-	queue := o.tun.outbound
-	if o.tun.route != nil {
-		routed := o.tun.route(packet.Bytes())
-		if routed != nil {
-			queue = routed
-		}
-	}
+	queue := o.tun.outboundQueue(packet.Bytes(), netip.Addr{})
 	if owner != nil {
 		// The connection's waiter record belongs to exactly one queue: migrate it before
 		// the queue pointer moves, so the old queue cannot keep a live claim and the new
@@ -281,22 +273,99 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 		}
 		owner.outboundQueue.Store(queue)
 	}
-	var fragments [][]byte
-	mtu := o.tun.MTU()
-	// A GSO frame is not fragmented by the stack when the device says it accepts several segments in
-	// one frame: the device is the one that knows the MSS, and cutting the aggregate into IP fragments
-	// would hand it the opposite of what it declared. Everything else larger than the MTU is
-	// fragmented here, because a device that cannot segment needs fragments.
-	gsoHandover := o.tun.capabilities.SegmentOffload && meta.gsoType != 0
-	if length > mtu && !gsoHandover {
-		var fragmentsBuilt bool
-		fragments, fragmentsBuilt = goFragmentPacket(&o.stack.fragmentIdentification, packet.Bytes(), mtu)
-		if !fragmentsBuilt {
-			packet.Release()
-			return errGoFrameDropped
-		}
+	fragments, ok := o.segment(queue, packet.Bytes(), &meta)
+	if !ok {
+		packet.Release()
+		return errGoFrameDropped
 	}
-	return queue.enqueueFrame(packet, fragments, meta, class, owner, segmentEnd)
+	if fragments != nil {
+		// The produced packets are complete IP packets: the segmentation and checksum facts
+		// described the original aggregate, not the frames it was split into.
+		return queue.enqueueFrame(packet, fragments, ForwardFrameMeta{}, class, owner, segmentEnd)
+	}
+	// The device header is written now, while the segmentation facts are still in hand: a
+	// bytes-only callback has no other way to learn them.
+	o.tun.encodeDeviceHeader(packet, meta)
+	return queue.enqueueFrame(packet, nil, meta, class, owner, segmentEnd)
+}
+
+func (o *goMemoryIO) segment(queue *OutboundQueue, packet []byte, meta *ForwardFrameMeta) ([][]byte, bool) {
+	mtu := queue.mtu()
+	if meta.gsoType == goGSONone {
+		if len(packet) <= mtu {
+			return nil, true
+		}
+		meta.completeChecksum(packet)
+		return o.tun.segmentForMTU(packet, mtu, !meta.forwarded)
+	}
+	size := mtu - int(meta.segmentHeaderLength(packet))
+	if int(meta.gsoSize) > size {
+		if meta.gsoType == goUDPGSOType || size <= 0 {
+			return o.fragmentSegments(packet, *meta, mtu)
+		}
+		meta.gsoSize = uint16(size)
+	}
+	if o.tun.capabilities.SegmentOffload {
+		return nil, true
+	}
+	return goSegmentPacket(packet, *meta)
+}
+
+func (o *goMemoryIO) fragmentSegments(packet []byte, meta ForwardFrameMeta, mtu int) ([][]byte, bool) {
+	segments, ok := goSegmentPacket(packet, meta)
+	if !ok {
+		return nil, false
+	}
+	var fragments [][]byte
+	for _, segment := range segments {
+		if len(segment) <= mtu {
+			fragments = append(fragments, segment)
+			continue
+		}
+		parts, ok := goFragmentPacket(&o.tun.fragmentID, segment, mtu)
+		if !ok {
+			return nil, false
+		}
+		fragments = append(fragments, parts...)
+	}
+	return fragments, true
+}
+
+func goSegmentPacket(packet []byte, meta ForwardFrameMeta) ([][]byte, bool) {
+	headerLength := int(meta.segmentHeaderLength(packet))
+	count := max((len(packet)-headerLength+int(meta.gsoSize)-1)/int(meta.gsoSize), 1)
+	if count > goGSOMaxSegments {
+		return nil, false
+	}
+	options := GSOOptions{
+		GSOType:    GSOUDPL4,
+		HdrLen:     uint16(headerLength),
+		CsumStart:  meta.checksumStart,
+		CsumOffset: meta.checksumOffset,
+		GSOSize:    meta.gsoSize,
+		NeedsCsum:  meta.needsChecksum,
+	}
+	switch meta.gsoType {
+	case goGSOTypeIPv4:
+		options.GSOType = GSOTCPv4
+	case goGSOTypeIPv6:
+		options.GSOType = GSOTCPv6
+	}
+	segmentLength := headerLength + int(meta.gsoSize)
+	storage := make([]byte, count*segmentLength)
+	segments := make([][]byte, count)
+	for index := range segments {
+		segments[index] = storage[index*segmentLength : (index+1)*segmentLength]
+	}
+	sizes := make([]int, count)
+	count, err := GSOSplit(packet, options, 0, segments, sizes, 0)
+	if err != nil {
+		return nil, false
+	}
+	for index := range count {
+		segments[index] = segments[index][:sizes[index]]
+	}
+	return segments[:count], true
 }
 
 func (o *goMemoryIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
@@ -340,6 +409,10 @@ func (o *goMemoryIO) flush() {
 
 func (o *goMemoryIO) mtu() int {
 	return o.tun.MTU()
+}
+
+func (o *goMemoryIO) pathMTU(destination netip.Addr) int {
+	return int(o.tun.PathMTU(destination))
 }
 
 func (o *goMemoryIO) supportsSockets() bool {

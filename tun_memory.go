@@ -3,11 +3,12 @@ package tun
 import (
 	"encoding/binary"
 	"errors"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
 
-	gtcpipheader "github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -33,6 +34,10 @@ type MemoryTunOptions struct {
 	Capabilities MemoryTunCapabilities
 	Outbound     func(packets []*buf.Buffer)
 	Route        func(packet []byte) *OutboundQueue
+	// RouteByDestination selects the outbound queue for a destination address.
+	RouteByDestination func(destination netip.Addr) *OutboundQueue
+	// IsLocalAddress reports whether an address belongs to this device.
+	IsLocalAddress func(address netip.Addr) bool
 	// OnAttach runs once, when a stack first attaches to the device. A bridge uses it to start
 	// consuming its transport only when the device can accept frames: before a stack attaches,
 	// MemoryTun drops writes (there is no reader yet), so a bridge that read earlier would
@@ -121,7 +126,7 @@ func (t *MemoryTun) encodeDeviceHeader(packet *buf.Buffer, meta ForwardFrameMeta
 			if meta.gsoType == memoryTunVirtioGsoUDP {
 				headerLength += 8
 			} else {
-				headerLength += uint16(gtcpipheader.TCP(payload[meta.checksumStart:]).DataOffset())
+				headerLength += uint16(header.TCP(payload[meta.checksumStart:]).DataOffset())
 			}
 		}
 		binary.LittleEndian.PutUint16(region[2:], headerLength)
@@ -153,6 +158,9 @@ type MemoryTun struct {
 	rearSpace        int
 	batchSize        int
 	route            func(packet []byte) *OutboundQueue
+	routeDestination func(destination netip.Addr) *OutboundQueue
+	isLocalAddress   func(address netip.Addr) bool
+	fragmentID       atomic.Uint32
 	capabilities     MemoryTunCapabilities
 	maxQueuedBytes   int64
 	queuedBytes      atomic.Int64
@@ -185,16 +193,18 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		batchSize = memoryTunDefaultBatchSize
 	}
 	memoryTun := &MemoryTun{
-		headroom:     options.Headroom,
-		rearSpace:    options.RearSpace,
-		batchSize:    batchSize,
-		route:        options.Route,
-		capabilities: options.Capabilities.normalized(),
-		inbound:      newGoPacketRing(4 * batchSize),
-		engineWake:   make(goSignal, 1),
-		closeSignal:  make(chan struct{}),
-		onAttach:     options.OnAttach,
-		onClose:      options.OnClose,
+		headroom:         options.Headroom,
+		rearSpace:        options.RearSpace,
+		batchSize:        batchSize,
+		route:            options.Route,
+		routeDestination: options.RouteByDestination,
+		isLocalAddress:   options.IsLocalAddress,
+		capabilities:     options.Capabilities.normalized(),
+		inbound:          newGoPacketRing(4 * batchSize),
+		engineWake:       make(goSignal, 1),
+		closeSignal:      make(chan struct{}),
+		onAttach:         options.OnAttach,
+		onClose:          options.OnClose,
 	}
 	outboundHandler := options.Outbound
 	if outboundHandler == nil {
@@ -220,12 +230,38 @@ func (t *MemoryTun) Start() error {
 	return nil
 }
 
-func (t *MemoryTun) UpdateRouteOptions(tunOptions Options) error {
+func (t *MemoryTun) UpdateOptions(tunOptions Options) error {
 	return nil
 }
 
 func (t *MemoryTun) MTU() int {
 	return int(t.mtu.Load())
+}
+
+func (t *MemoryTun) PathMTU(destination netip.Addr) uint32 {
+	return uint32(t.outboundQueue(nil, destination).mtu())
+}
+
+func (t *MemoryTun) outboundQueue(packet []byte, destination netip.Addr) *OutboundQueue {
+	queue := (*OutboundQueue)(nil)
+	if t.route != nil && packet != nil {
+		queue = t.route(packet)
+	} else if t.routeDestination != nil {
+		if !destination.IsValid() && packet != nil {
+			if header.IPVersion(packet) == header.IPv4Version {
+				destination = header.IPv4(packet).DestinationAddr()
+			} else {
+				destination = header.IPv6(packet).DestinationAddr()
+			}
+		}
+		if destination.IsValid() {
+			queue = t.routeDestination(destination)
+		}
+	}
+	if queue == nil {
+		return t.outbound
+	}
+	return queue
 }
 
 func (t *MemoryTun) UpdateMTU(mtu int) {

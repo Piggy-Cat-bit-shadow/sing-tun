@@ -319,6 +319,7 @@ func (s *Go) Start() error {
 			udpNats[index] = udpNat
 		}
 		s.dispatcher = NewForwardDispatcher(s.handler, &goWriteback{platformIO: queues[0]}, s.logger, s.udpNATOptions, s.icmpTimeout)
+		s.dispatcher.mtu = uint32(s.mtu)
 	}
 	s.udpNats = udpNats
 	if natCount > 1 {
@@ -359,6 +360,10 @@ func (s *Go) PortMTU() uint32 {
 	return uint32(s.mtu)
 }
 
+func (s *Go) UpstreamPort() any {
+	return s.tun
+}
+
 func (s *Go) AttachReturn(returnPath Return) error {
 	if returnPath == nil {
 		return E.New("nil return path")
@@ -384,7 +389,7 @@ func (s *Go) WritePackets(packets [][]byte) error {
 	platformIO := s.engines[0].platformIO
 	var writeErr error
 	for _, packet := range packets {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{forwarded: true})))
 	}
 	return writeErr
 }
