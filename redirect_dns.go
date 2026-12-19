@@ -111,23 +111,51 @@ func (h *dnsHijackHandler) shouldRewrite(network uint8, source netip.Addr, desti
 }
 
 func (h *dnsHijackHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
+	return h.JudgeFlowWithUser("", network, source, destination, firstPacket)
+}
+
+// JudgeFlowWithUser keeps the UserHandler capability across the DNS rewrite wrapper. Forwarding
+// only the anonymous method made a UserHandler look like a plain Handler to the dispatcher, which
+// then classified every named user's flow without the identity it was carrying.
+func (h *dnsHijackHandler) JudgeFlowWithUser(user string, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
 	if !h.shouldRewrite(network, source.Addr(), destination) {
-		return h.Handler.JudgeFlow(network, source, destination, firstPacket)
+		return h.judgeFlowWithUser(user, network, source, destination, firstPacket)
 	}
 	rewritten := netip.AddrPortFrom(h.dnsServer6, 53)
-	verdict := h.Handler.JudgeFlow(network, source, rewritten, firstPacket)
+	verdict := h.judgeFlowWithUser(user, network, source, rewritten, firstPacket)
 	if (verdict.Action == ActionFlow || (verdict.Action == ActionBypass && verdict.Port != nil)) && !verdict.Destination.IsValid() {
 		verdict.Destination = rewritten
 	}
 	return verdict
 }
 
+func (h *dnsHijackHandler) judgeFlowWithUser(user string, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict {
+	if handler, loaded := h.Handler.(UserHandler); loaded {
+		return handler.JudgeFlowWithUser(user, network, source, destination, firstPacket)
+	}
+	// The wrapped handler never had a way to consume an identity; keep the ordinary Handler path
+	// working exactly as before instead of dropping the packet.
+	return h.Handler.JudgeFlow(network, source, destination, firstPacket)
+}
+
 func (h *dnsHijackHandler) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	h.NewDNSPacketWithUser("", payload, source, destination, writer)
+}
+
+func (h *dnsHijackHandler) NewDNSPacketWithUser(user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
 	if destination.IsIP() && h.shouldRewrite(uint8(header.UDPProtocolNumber), source.Addr, destination.AddrPort()) {
-		h.Handler.NewDNSPacket(payload, source, M.SocksaddrFrom(h.dnsServer6, 53), &dnsHijackPacketWriter{
+		h.newDNSPacketWithUser(user, payload, source, M.SocksaddrFrom(h.dnsServer6, 53), &dnsHijackPacketWriter{
 			writer:              writer,
 			originalDestination: destination,
 		})
+		return
+	}
+	h.newDNSPacketWithUser(user, payload, source, destination, writer)
+}
+
+func (h *dnsHijackHandler) newDNSPacketWithUser(user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if handler, loaded := h.Handler.(UserHandler); loaded {
+		handler.NewDNSPacketWithUser(user, payload, source, destination, writer)
 		return
 	}
 	h.Handler.NewDNSPacket(payload, source, destination, writer)

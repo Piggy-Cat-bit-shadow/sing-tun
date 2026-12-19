@@ -117,7 +117,7 @@ type forwardFlow struct {
 	reverseKey   flowKey
 	forwardRule  rewriteRule
 	reverseRule  rewriteRule
-	effectiveMTU uint32
+	effectiveMTU atomic.Uint32
 	protocol     uint8
 	udpTimeout   time.Duration
 	tracker      FlowTracker
@@ -191,6 +191,7 @@ type ForwardDispatcher struct {
 	icmpTimeout  time.Duration
 
 	closed      atomic.Bool
+	closeOnce   sync.Once
 	portsAccess sync.Mutex
 	ports       map[Port]*portReturn
 	// routedPort is the return path of the one port that serves flows from the local stack. It is
@@ -240,6 +241,9 @@ type ForwardStage struct {
 	segmentBuffers [][]byte
 	segmentSizes   []int
 	segmentUsed    int
+	// flushEntryHook is a test seam for the window between Flush's unlocked closed check and the
+	// stage lock, where Close can run first. Production leaves it nil.
+	flushEntryHook func()
 }
 
 // heldPacket is one packet parked while its flow is judged. The bytes are a private copy: the
@@ -252,9 +256,10 @@ type heldPacket struct {
 }
 
 type flowJudgement struct {
-	key     flowKey
-	packets []heldPacket
-	verdict FlowVerdict
+	key        flowKey
+	generation uint32
+	packets    []heldPacket
+	verdict    FlowVerdict
 }
 
 func addrToTCPIP(addr netip.Addr) tcpip.Address {
@@ -315,41 +320,73 @@ func (d *ForwardDispatcher) Close() {
 	if d == nil {
 		return
 	}
-	d.closed.Store(true)
-	d.stagesAccess.Lock()
-	stages := d.stages
-	d.stagesAccess.Unlock()
-	for _, stage := range stages {
-		stage.access.Lock()
-		for key, entry := range stage.table {
-			stage.removeEntry(key, entry, FlowCloseReset)
-		}
-		// Judgements that have not resumed yet own private packet copies. Dropping them here is
-		// what makes Close bounded: the judge goroutine may still be inside JudgeFlow, and it must
-		// find its judgement gone when it returns instead of re-installing a flow after close.
-		clear(stage.judging)
-		stage.judged = nil
-		stage.held = 0
-		// A stage closed with owned packets still staged would otherwise leak them: Flush returns
-		// early once the dispatcher is closed. The release is under the same lock Flush takes for
-		// the port loop, so a Flush that already passed the closed check cannot hand a buffer to
-		// the port while it is being released here.
-		for index := range stage.ports {
-			if len(stage.ports[index].buffers) > 0 {
-				buf.ReleaseMulti(stage.ports[index].buffers)
-				stage.ports[index].buffers = nil
+	// Close is idempotent and a concurrent Close waits for the same completion: sync.Once both
+	// elects the single releaser and makes later callers observe a finished cleanup. Setting the
+	// closed bit inside the once, before any lock, keeps the existing contract that Dispatch
+	// refuses immediately while an in-flight Flush holds the stage lock.
+	d.closeOnce.Do(func() {
+		d.closed.Store(true)
+		d.stagesAccess.Lock()
+		stages := d.stages
+		d.stagesAccess.Unlock()
+		for _, stage := range stages {
+			stage.access.Lock()
+			for key, entry := range stage.table {
+				stage.removeEntry(key, entry, FlowCloseReset)
 			}
+			clear(stage.table)
+			// Judgements that have not resumed yet own private packet copies. Drop the packet
+			// references immediately: the judge goroutine may still be blocked inside JudgeFlow,
+			// and it must find its judgement gone when it returns instead of re-installing a flow
+			// after close. Clearing the slice data also releases the packets the goroutine would
+			// otherwise keep alive for as long as the handler runs.
+			for _, judgement := range stage.judging {
+				judgement.packets = nil
+			}
+			clear(stage.judging)
+			for _, judgement := range stage.judged {
+				judgement.packets = nil
+			}
+			clear(stage.judged)
+			stage.judged = stage.judged[:0]
+			stage.held = 0
+			// A stage closed with packets still staged would otherwise leak them (or, for owned
+			// buffers, keep the pool charges): Flush returns early once the dispatcher is closed.
+			// The release and clears are under the same lock Flush takes around the port loop and
+			// the return writeback, so a Flush already inside the critical section is waited for
+			// and a Flush that passed the entry check re-checks closed after taking the lock.
+			for index := range stage.ports {
+				staged := &stage.ports[index]
+				if len(staged.buffers) > 0 {
+					buf.ReleaseMulti(staged.buffers)
+					clear(staged.buffers)
+				}
+				staged.buffers = nil
+				if len(staged.packets) > 0 {
+					clear(staged.packets)
+				}
+				staged.packets = nil
+			}
+			if len(stage.writebackBatch) > 0 {
+				clear(stage.writebackBatch)
+			}
+			stage.writebackBatch = nil
+			clear(stage.segmentBuffers)
+			stage.segmentBuffers = nil
+			stage.segmentSizes = nil
+			stage.segmentUsed = 0
+			stage.access.Unlock()
 		}
-		stage.access.Unlock()
-	}
-	d.portsAccess.Lock()
-	returnPaths := slices.Collect(maps.Values(d.ports))
-	d.portsAccess.Unlock()
-	d.routedPort.Store(nil)
-	for _, returnPath := range returnPaths {
-		returnPath.nat.port.DetachReturn(returnPath)
-		releasePortNAT(returnPath.nat)
-	}
+		d.portsAccess.Lock()
+		returnPaths := slices.Collect(maps.Values(d.ports))
+		clear(d.ports)
+		d.portsAccess.Unlock()
+		d.routedPort.Store(nil)
+		for _, returnPath := range returnPaths {
+			returnPath.nat.port.DetachReturn(returnPath)
+			releasePortNAT(returnPath.nat)
+		}
+	})
 }
 
 func (s *ForwardStage) Dispatch(packet []byte) bool {
@@ -422,6 +459,7 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 	now := s.dispatcher.now()
 	s.access.Lock()
 	defer s.access.Unlock()
+	s.syncResetLocked()
 	entry, loaded := s.table[key]
 	if loaded {
 		if entryExpired(entry, now) {
@@ -448,7 +486,7 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 		(parsed.tcpFlags&header.TCPFlagSyn == 0 || parsed.tcpFlags&header.TCPFlagAck != 0) {
 		return false
 	}
-	judgement = &flowJudgement{key: key}
+	judgement = &flowJudgement{key: key, generation: s.resetSeen}
 	if !s.hold(judgement, packet, parsed, meta) {
 		// The stage is already holding its whole budget for other judgements. Dropping this
 		// packet keeps the bound; queueing it would not.
@@ -485,6 +523,58 @@ func (s *ForwardStage) hold(judgement *flowJudgement, packet []byte, parsed *for
 	return true
 }
 
+// syncResetLocked applies a pending network reset to this stage. The caller holds s.access.
+//
+// ResetNetwork is an atomic generation bump and deliberately takes no stage lock (a blocked port
+// write must not stall it). The generation is therefore consumed here, at the next operation that
+// touches the stage under the lock. Everything owned by the old generation is invalidated as one
+// unit: installed flows, judgements still inside JudgeFlow, completed judgements waiting for the
+// resume pump, staged packets/buffers, and return writes waiting in the batch. A late worker is
+// rejected by its generation or by the missing map entry, so it cannot install into the new
+// generation even when the same five-tuple (and the same user) is being judged again.
+func (s *ForwardStage) syncResetLocked() {
+	d := s.dispatcher
+	generation := d.resetGeneration.Load()
+	if s.resetSeen == generation {
+		return
+	}
+	s.resetSeen = generation
+	for key, entry := range s.table {
+		s.removeEntry(key, entry, FlowCloseReset)
+	}
+	clear(s.table)
+	for key, judgement := range s.judging {
+		s.held -= len(judgement.packets)
+		judgement.packets = nil
+		delete(s.judging, key)
+	}
+	for _, judgement := range s.judged {
+		s.held -= len(judgement.packets)
+		judgement.packets = nil
+	}
+	clear(s.judged)
+	s.judged = s.judged[:0]
+	if s.held < 0 {
+		s.held = 0
+	}
+	for index := range s.ports {
+		staged := &s.ports[index]
+		if len(staged.buffers) > 0 {
+			buf.ReleaseMulti(staged.buffers)
+			clear(staged.buffers)
+		}
+		staged.buffers = nil
+		if len(staged.packets) > 0 {
+			clear(staged.packets)
+		}
+		staged.packets = nil
+	}
+	if len(s.writebackBatch) > 0 {
+		clear(s.writebackBatch)
+	}
+	s.writebackBatch = nil
+}
+
 func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 	key := judgement.key
 	var verdict FlowVerdict
@@ -500,6 +590,21 @@ func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 	if s.judging[key] != judgement {
 		// Close (or Flush) dropped the judgement while JudgeFlow was running. The packets are
 		// already released; do not install a flow into a closed stage.
+		s.access.Unlock()
+		return
+	}
+	if judgement.generation != s.dispatcher.resetGeneration.Load() || judgement.generation != s.resetSeen {
+		// ResetNetwork invalidated the generation while JudgeFlow was running. Drop this
+		// judgement now instead of queueing a verdict that could install into the new generation.
+		// syncResetLocked may not have run yet on this stage (ResetNetwork only bumps the atomic),
+		// so release this judgement's own hold here; other old entries are cleaned by the next
+		// sync. A new same-tuple judgement has its own pointer and is unaffected.
+		delete(s.judging, key)
+		s.held -= len(judgement.packets)
+		if s.held < 0 {
+			s.held = 0
+		}
+		judgement.packets = nil
 		s.access.Unlock()
 		return
 	}
@@ -525,6 +630,7 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 		s.access.Unlock()
 		return
 	}
+	s.syncResetLocked()
 	now := s.dispatcher.now()
 	for _, judgement := range s.judged {
 		delete(s.judging, judgement.key)
@@ -768,6 +874,26 @@ const (
 
 const exhaustedLogInterval = 5 * time.Second
 
+// resolveEffectiveMTU is the single source of a flow's path MTU: the smaller of the return path
+// to the client and the outbound port's path to the server. Both sides may be per-peer queues; the
+// writeback and port interfaces answer for the specific addresses of this flow.
+func (s *ForwardStage) resolveEffectiveMTU(clientAddress netip.Addr, serverAddress netip.Addr, port Port) uint32 {
+	clientMTU := s.dispatcher.mtu
+	if link, ok := s.writeback.(PortWithPathMTU); ok {
+		clientMTU = link.PathMTU(clientAddress)
+	}
+	var effectiveMTU uint32
+	if link, ok := portCapability[PortWithPathMTU](port); ok {
+		effectiveMTU = link.PathMTU(serverAddress)
+	} else {
+		effectiveMTU = port.PortMTU()
+	}
+	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
+		effectiveMTU = clientMTU
+	}
+	return effectiveMTU
+}
+
 func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*forwardFlow, createFlowResult) {
 	if packet.user != "" {
 		return nil, createFlowUnattributable
@@ -796,19 +922,7 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if verdict.Destination.Port() != 0 && !isICMP {
 		serverPort = verdict.Destination.Port()
 	}
-	clientMTU := s.dispatcher.mtu
-	if link, ok := s.writeback.(PortWithPathMTU); ok {
-		clientMTU = link.PathMTU(packet.source.Addr())
-	}
-	var effectiveMTU uint32
-	if link, ok := portCapability[PortWithPathMTU](verdict.Port); ok {
-		effectiveMTU = link.PathMTU(serverAddress)
-	} else {
-		effectiveMTU = verdict.Port.PortMTU()
-	}
-	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
-		effectiveMTU = clientMTU
-	}
+	effectiveMTU := s.resolveEffectiveMTU(packet.source.Addr(), serverAddress, verdict.Port)
 	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
 		return nil, createFlowUnsupported
 	}
@@ -834,7 +948,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	flow := &forwardFlow{
 		nat:                      nat,
 		owner:                    s,
-		effectiveMTU:             effectiveMTU,
 		protocol:                 packet.protocol,
 		udpTimeout:               udpTimeout,
 		clientAddress:            packet.source.Addr(),
@@ -845,6 +958,7 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 		dnatAddress:              serverAddress != clientDestinationAddress,
 		dnatPort:                 serverPort != clientDestinationPort && !isICMP,
 	}
+	flow.effectiveMTU.Store(effectiveMTU)
 	flow.forwardRule = rewriteRule{
 		sourceAddress:     addrToTCPIP(portAddress),
 		rewriteSourcePort: true,
@@ -881,6 +995,9 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 func (d *ForwardDispatcher) natFor(port Port) *portNAT {
 	d.portsAccess.Lock()
 	defer d.portsAccess.Unlock()
+	if d.closed.Load() {
+		return nil
+	}
 	returnPath, loaded := d.ports[port]
 	if loaded {
 		return returnPath.nat
@@ -906,7 +1023,17 @@ func (d *ForwardDispatcher) natFor(port Port) *portNAT {
 }
 
 func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta) {
-	effectiveMTU := flow.effectiveMTU
+	effectiveMTU := flow.effectiveMTU.Load()
+	if effectiveMTU == 0 || uint32(len(raw)) > effectiveMTU {
+		// Path MTU is a property of the peer at send time, not only at flow creation. Refresh when
+		// a packet would exceed the cached limit (the common case stays one atomic load): a
+		// lowered MTU takes effect on an existing flow, and a raised one lets it use the new room.
+		refreshed := s.resolveEffectiveMTU(flow.clientAddress, flow.serverAddress, flow.nat.port)
+		if refreshed != effectiveMTU {
+			effectiveMTU = refreshed
+			flow.effectiveMTU.Store(effectiveMTU)
+		}
+	}
 	if meta != nil {
 		meta.completeChecksum(raw)
 		if meta.gsoSize != 0 && packet.protocol == uint8(header.TCPProtocolNumber) {
@@ -919,7 +1046,7 @@ func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, r
 	}
 	split := packet.splitForMTU(effectiveMTU, false)
 	if split.kind == splitTooBig {
-		s.writebackBatch = append(s.writebackBatch, buildICMPError(packet, ICMPErrorPacketTooBig, flow.effectiveMTU, s.writeback.ReturnHeadroom()))
+		s.writebackBatch = append(s.writebackBatch, buildICMPError(packet, ICMPErrorPacketTooBig, effectiveMTU, s.writeback.ReturnHeadroom()))
 		return
 	}
 	if flow.tracker != nil {
@@ -930,7 +1057,7 @@ func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, r
 	case splitTCP:
 		s.resegmentTCP(flow, packet, raw, effectiveMTU)
 	case splitIPv4:
-		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU)
+		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), effectiveMTU)
 		if ok {
 			for _, fragment := range fragments {
 				s.stagePort(flow.nat, fragment)
@@ -957,7 +1084,7 @@ func (s *ForwardStage) copyForStage(raw []byte) []byte {
 func rewriteForward(flow *forwardFlow, packet *forwardPacket) {
 	if packet.isTCPSyn() {
 		applyRewriteRaw(packet, &flow.forwardRule)
-		clampTCPMSS(packet, flow.effectiveMTU)
+		clampTCPMSS(packet, flow.effectiveMTU.Load())
 		recomputeChecksums(packet)
 	} else {
 		applyRewrite(packet, &flow.forwardRule)
@@ -1029,19 +1156,21 @@ func (s *ForwardStage) Flush() {
 	if d.closed.Load() {
 		return
 	}
-	now := d.now()
-	generation := d.resetGeneration.Load()
-	if s.resetSeen != generation {
-		s.resetSeen = generation
-		s.access.Lock()
-		for key, entry := range s.table {
-			s.removeEntry(key, entry, FlowCloseReset)
-		}
-		s.access.Unlock()
+	if s.flushEntryHook != nil {
+		s.flushEntryHook()
 	}
-	// The port loop runs under access: Close releases staged owned buffers under the same lock, so
-	// a Flush that observed the dispatcher open cannot race a close-time release.
+	now := d.now()
+	// Take the stage lock once for the reset, the port loop and the return writeback. The closed
+	// flag is checked again after acquiring it: Close may have run between the entry check and
+	// here, and it would already have released the staged buffers and detached the NAT port.
+	// Everything handed to a port or the writeback happens in this critical section, so Close
+	// waits for an in-flight write instead of releasing its input underneath it.
 	s.access.Lock()
+	if d.closed.Load() {
+		s.access.Unlock()
+		return
+	}
+	s.syncResetLocked()
 	for index := range s.ports {
 		staged := &s.ports[index]
 		if len(staged.buffers) > 0 {
@@ -1068,7 +1197,6 @@ func (s *ForwardStage) Flush() {
 		clear(staged.packets)
 		staged.packets = staged.packets[:0]
 	}
-	s.access.Unlock()
 	if retain := max(s.segmentUsed, segmentRetainCount); len(s.segmentBuffers) > retain {
 		clear(s.segmentBuffers[retain:])
 		s.segmentBuffers = s.segmentBuffers[:retain]
@@ -1083,10 +1211,13 @@ func (s *ForwardStage) Flush() {
 		clear(s.writebackBatch)
 		s.writebackBatch = s.writebackBatch[:0]
 	}
+	s.access.Unlock()
 	if now-s.lastSweep >= int64(flowSweepInterval) {
 		s.lastSweep = now
 		s.access.Lock()
-		s.sweep(now)
+		if !d.closed.Load() {
+			s.sweep(now)
+		}
 		s.access.Unlock()
 	}
 }
@@ -1379,7 +1510,7 @@ func (r *portReturn) classifyReturn(raw []byte, headroom int, now int64) (return
 	flow.observeReverse(&parsed, now)
 	if parsed.isTCPSyn() {
 		applyRewriteRaw(&parsed, rule)
-		clampTCPMSS(&parsed, flow.effectiveMTU)
+		clampTCPMSS(&parsed, flow.effectiveMTU.Load())
 		recomputeChecksums(&parsed)
 	} else {
 		applyRewrite(&parsed, rule)

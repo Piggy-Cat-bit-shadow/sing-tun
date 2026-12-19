@@ -26,8 +26,54 @@ type fragmentEntry struct {
 	flow     *forwardFlow
 	rule     *rewriteRule
 	deadline int64
-	received int
-	total    int
+	// intervals is the sorted, disjoint, non-adjacent set of byte ranges received so far.
+	// Counting only the total bytes received was wrong: a duplicate fragment made the count reach
+	// the declared total while a middle range had never arrived, which deleted the mapping before
+	// the datagram was actually complete.
+	intervals []fragmentInterval
+	total     int
+}
+
+type fragmentInterval struct {
+	start int
+	end   int
+}
+
+func (e *fragmentEntry) addInterval(start, end int) {
+	if end <= start {
+		return
+	}
+	merged := make([]fragmentInterval, 0, len(e.intervals)+1)
+	inserted := false
+	for _, interval := range e.intervals {
+		if interval.end < start {
+			merged = append(merged, interval)
+			continue
+		}
+		if interval.start > end {
+			if !inserted {
+				merged = append(merged, fragmentInterval{start: start, end: end})
+				inserted = true
+			}
+			merged = append(merged, interval)
+			continue
+		}
+		start = min(start, interval.start)
+		end = max(end, interval.end)
+	}
+	if !inserted {
+		merged = append(merged, fragmentInterval{start: start, end: end})
+	}
+	e.intervals = merged
+}
+
+// contiguousFromZero reports how many leading bytes are covered. Intervals are merged, so the
+// first interval is the only one that can start at zero and extend the continuous prefix.
+func (e *fragmentEntry) contiguousFromZero() int {
+	if len(e.intervals) == 0 || e.intervals[0].start != 0 {
+		return 0
+	}
+	return e.intervals[0].end
 }
 
 type fragmentTable struct {
@@ -53,7 +99,9 @@ func (t *fragmentTable) insert(key fragmentKey, flow *forwardFlow, rule *rewrite
 			return
 		}
 	}
-	t.entries[key] = &fragmentEntry{flow: flow, rule: rule, deadline: now + int64(fragmentTimeout), received: received, total: -1}
+	entry := &fragmentEntry{flow: flow, rule: rule, deadline: now + int64(fragmentTimeout), total: -1}
+	entry.addInterval(0, received)
+	t.entries[key] = entry
 }
 
 func (t *fragmentTable) remove(key fragmentKey) {
@@ -73,11 +121,18 @@ func (t *fragmentTable) lookup(key fragmentKey, info fragmentInfo, now int64) *f
 		delete(t.entries, key)
 		return nil
 	}
-	entry.received += len(info.payload)
+	entry.addInterval(info.offset, info.offset+len(info.payload))
 	if !info.more {
-		entry.total = info.offset + len(info.payload)
+		total := info.offset + len(info.payload)
+		if entry.total >= 0 && entry.total != total {
+			// Two terminating fragments disagree about where the datagram ends. Do not keep
+			// extending or completing a mapping whose length is ambiguous.
+			delete(t.entries, key)
+			return nil
+		}
+		entry.total = total
 	}
-	if entry.total >= 0 && entry.received >= entry.total {
+	if entry.total >= 0 && entry.contiguousFromZero() >= entry.total {
 		delete(t.entries, key)
 	}
 	return entry
