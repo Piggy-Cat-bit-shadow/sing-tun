@@ -53,6 +53,7 @@ type NativeTun struct {
 	udpGROTable         *udpGROTable
 	gro                 groDisablementFlags
 	txChecksumOffload   bool
+	updateAccess        sync.Mutex
 }
 
 func New(options Options) (Tun, error) {
@@ -339,6 +340,8 @@ func (t *NativeTun) Name() (string, error) {
 }
 
 func (t *NativeTun) Start() error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	if t.options.FileDescriptor == 0 {
 		if !t.options.EXP_ExternalConfiguration && t.options.NetNs == "" {
 			t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
@@ -364,7 +367,7 @@ func (t *NativeTun) Start() error {
 }
 
 func (t *NativeTun) start() error {
-	tunLink, err := netlink.LinkByName(t.options.Name)
+	tunLink, err := linuxLinkByName(t.options.Name)
 	if err != nil {
 		return E.Cause(err, "find tun interface")
 	}
@@ -439,6 +442,8 @@ func (t *NativeTun) start() error {
 }
 
 func (t *NativeTun) Close() error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
@@ -449,7 +454,7 @@ func (t *NativeTun) Close() error {
 		t.unsetSearchDomainForSystemdResolved()
 	}
 	return E.Errors(runInNetworkNamespace(t.options.NetNs, func() error {
-		tunLink, err := netlink.LinkByName(t.options.Name)
+		tunLink, err := linuxLinkByName(t.options.Name)
 		if err != nil {
 			return E.Errors(E.Cause(err, "find tun interface"), t.unsetRules())
 		}
@@ -676,14 +681,14 @@ func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
 func updateAddresses(tunLink netlink.Link, previous, addresses []netip.Prefix) error {
 	removed := difference(previous, addresses)
 	for _, address := range removed {
-		err := netlink.AddrDel(tunLink, &netlink.Addr{IPNet: prefixToIPNet(address)})
+		err := linuxAddrDel(tunLink, &netlink.Addr{IPNet: prefixToIPNet(address)})
 		if err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
 			return E.Cause(err, "delete address ", address)
 		}
 	}
 	if len(removed) > 0 && len(addresses) > 0 {
 		// Linux can remove secondary IPv4 addresses together with the primary address of a subnet.
-		installed, err := netlink.AddrList(tunLink, netlink.FAMILY_ALL)
+		installed, err := linuxAddrList(tunLink, netlink.FAMILY_ALL)
 		if err != nil {
 			return E.Cause(err, "list addresses")
 		}
@@ -693,12 +698,7 @@ func updateAddresses(tunLink netlink.Link, previous, addresses []netip.Prefix) e
 		})
 	}
 	for _, address := range difference(addresses, previous) {
-		addr := netlink.Addr{IPNet: prefixToIPNet(address)}
-		if address.Addr().Is6() {
-			// Linux briefly leaves even NOARP TUN addresses tentative and may select a source from another interface.
-			addr.Flags = unix.IFA_F_NODAD
-		}
-		err := netlink.AddrAdd(tunLink, &addr)
+		err := linuxAddrAdd(tunLink, linuxLinkAddress(address))
 		if err != nil && !errors.Is(err, unix.EEXIST) {
 			return E.Cause(err, "add address ", address)
 		}
@@ -707,6 +707,8 @@ func updateAddresses(tunLink netlink.Link, previous, addresses []netip.Prefix) e
 }
 
 func (t *NativeTun) UpdateOptions(tunOptions Options) error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	if t.options.FileDescriptor > 0 {
 		return nil
 	} else if t.options.EXP_ExternalConfiguration {
@@ -717,49 +719,17 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 		tunOptions.IPRoute2TableIndex = t.options.IPRoute2TableIndex
 	}
 	return runInNetworkNamespace(t.options.NetNs, func() error {
-		tunLink, err := netlink.LinkByName(t.options.Name)
+		tunLink, err := linuxLinkByName(t.options.Name)
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		oldAddresses := slices.Concat(t.options.Inet4Address, t.options.Inet6Address)
-		addresses := slices.Concat(tunOptions.Inet4Address, tunOptions.Inet6Address)
-		oldRoutes, err := t.options.routes(tunLink)
-		if err != nil {
+		if err = applyLinuxOptionsUpdate(tunLink, t.options, tunOptions); err != nil {
+			// The transaction rolled its completed steps back on failure; t.options still describes
+			// the previous state and a same-value retry replays the whole transition.
 			return err
 		}
-		routes, err := tunOptions.routes(tunLink)
-		if err != nil {
-			return err
-		}
-		oldRules, rules := t.options.rules(), tunOptions.rules()
-		for _, rule := range ruleDifference(oldRules, rules) {
-			err = netlink.RuleDel(rule)
-			if err != nil {
-				return E.Cause(err, "delete rule ", rule)
-			}
-		}
-		err = removeRoutes(difference(oldRoutes, routes))
-		if err != nil {
-			return err
-		}
-		refreshRoutes := len(routes) > 0 && len(difference(t.options.Inet4Address, tunOptions.Inet4Address)) > 0
 		t.options = tunOptions
-		err = updateAddresses(tunLink, oldAddresses, addresses)
-		if err != nil {
-			return err
-		}
-		if refreshRoutes {
-			// Removing the last IPv4 address also drops the interface's IPv4 routes, including those in policy routing tables.
-			oldRoutes, err = installedRoutes(tunLink, tunOptions.IPRoute2TableIndex)
-			if err != nil {
-				return err
-			}
-		}
-		err = addRoutes(difference(routes, oldRoutes))
-		if err != nil {
-			return err
-		}
-		return addRules(ruleDifference(rules, oldRules))
+		return nil
 	})
 }
 
@@ -781,7 +751,7 @@ func (r linuxRoute) netlinkRoute() *netlink.Route {
 
 func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
 	filter := &netlink.Route{Table: table, LinkIndex: tunLink.Attrs().Index}
-	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	routes, err := linuxRouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
 	if err != nil {
 		return nil, E.Cause(err, "list routes")
 	}
@@ -1301,7 +1271,7 @@ func addRoutes(routes []linuxRoute) error {
 func removeRoutes(routes []linuxRoute) error {
 	var err error
 	for _, route := range routes {
-		deleteErr := netlink.RouteDel(route.netlinkRoute())
+		deleteErr := linuxRouteDel(route.netlinkRoute())
 		if deleteErr != nil {
 			err = E.Errors(err, E.Cause(deleteErr, "delete route ", route.destination))
 		}
@@ -1318,39 +1288,10 @@ func ruleDifference(rules, excluded []*netlink.Rule) []*netlink.Rule {
 }
 
 func addRules(rules []*netlink.Rule) error {
-	var uidRangeChecked bool
 	for i, rule := range rules {
-		if rule.Priority < 0 {
-			rule.Priority = nextIndex6()
-		}
-		err := netlink.RuleAdd(rule)
+		_, err := addLinuxRule(rule)
 		if err != nil {
-			if rule.Type == unix.FR_ACT_UNREACHABLE && errors.Is(err, unix.EAFNOSUPPORT) {
-				socketFd, socketErr := unix.Socket(rule.Family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-				if socketErr == nil {
-					unix.Close(socketFd)
-				} else if errors.Is(socketErr, unix.EAFNOSUPPORT) {
-					continue
-				}
-			}
 			return E.Cause(err, "add rule ", i, "/", len(rules))
-		}
-		// A kernel before Linux 4.10 accepts a rule carrying a uid range and silently drops the
-		// range, which would send the excluded user's traffic through the tunnel instead of
-		// letting the rule skip it. Read the rule back and refuse to run on such a kernel. A
-		// failed read-back is refused too: without it the guarantee is unverified, and the whole
-		// point of the rule is that this traffic stays out of the tunnel.
-		if rule.UIDRange != nil && !uidRangeChecked {
-			uidRangeChecked = true
-			installedRules, listErr := netlink.RuleListFiltered(rule.Family, &netlink.Rule{Priority: rule.Priority}, netlink.RT_FILTER_PRIORITY)
-			if listErr != nil {
-				return E.Cause(listErr, "read back the installed uid range rule")
-			}
-			if !slices.ContainsFunc(installedRules, func(it netlink.Rule) bool {
-				return it.UIDRange != nil
-			}) {
-				return E.New("uid range rules are not supported by the kernel (Linux 4.10 or later is required)")
-			}
 		}
 	}
 	return nil
@@ -1364,13 +1305,13 @@ func (t *NativeTun) unsetRules() error {
 		// Delete by the rule's own identity (family, output interface, table) instead of a
 		// remembered priority: the rule this instance created is exactly the one for its table on
 		// its interface, and a missing rule is not an error on a repeated cleanup.
-		err := netlink.RuleDel(t.ipv6RuleDelete())
+		err := linuxRuleDel(t.ipv6RuleDelete())
 		if err != nil && !errors.Is(err, unix.ENOENT) {
 			return E.Cause(err, "unset rule6")
 		}
 	}
 	if t.options.AutoRoute {
-		ruleList, err := netlink.RuleList(netlink.FAMILY_ALL)
+		ruleList, err := linuxRuleList(netlink.FAMILY_ALL)
 		if err != nil {
 			return E.Cause(err, "list rules")
 		}
@@ -1381,7 +1322,7 @@ func (t *NativeTun) unsetRules() error {
 				ruleToDel := netlink.NewRule()
 				ruleToDel.Family = rule.Family
 				ruleToDel.Priority = rule.Priority
-				err = netlink.RuleDel(ruleToDel)
+				err = linuxRuleDel(ruleToDel)
 				if err != nil {
 					return E.Cause(err, "unset rule ", rule.Priority, " for ", rule.Family)
 				}

@@ -48,10 +48,11 @@ type NativeTun struct {
 	// (40 + 32 bytes) and a rawfile.MsgHdrX (56 bytes), for both directions. The system stack
 	// (stack_system.go) and the mixed stack (stack_mixed.go) do call these, so the machinery
 	// cannot be removed - only deferred.
-	batchOnce   sync.Once
-	writeAccess sync.Mutex
-	closed      bool
-	options     Options
+	batchOnce    sync.Once
+	writeAccess  sync.Mutex
+	updateAccess sync.Mutex
+	closed       bool
+	options      Options
 	// routes is every route this device installed, kept so unsetRoutes removes exactly those
 	// instead of rebuilding the range set from options. Upstream introduced the record; the
 	// fork keeps its batchOnce/handedOver fields around it.
@@ -198,6 +199,8 @@ func New(options Options) (Tun, error) {
 }
 
 func (t *NativeTun) Start() error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	if t.options.EXP_ExternalConfiguration {
 		return nil
 	}
@@ -206,6 +209,8 @@ func (t *NativeTun) Start() error {
 }
 
 func (t *NativeTun) Close() error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	t.stopFd.Stop()
 	t.readAccess.Lock()
 	defer t.readAccess.Unlock()
@@ -561,63 +566,110 @@ func (t *NativeTun) TXChecksumOffload() bool {
 }
 
 func (t *NativeTun) UpdateOptions(tunOptions Options) error {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
 	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return nil
 	}
-	err := updateAddresses(&t.options, &tunOptions)
+	previous := t.options
+	var undo optionUpdateUndo
+	addressUndo, err := updateDarwinAddressesTracked(&previous, &tunOptions)
 	if err != nil {
-		return err
+		if addressUndo != nil {
+			if restoreErr := addressUndo(); restoreErr != nil {
+				return undo.rollback(E.Errors(err, restoreErr))
+			}
+		}
+		return undo.rollback(err)
+	}
+	undo.push(addressUndo)
+	if err = t.updateRoutesFor(tunOptions, &undo); err != nil {
+		return undo.rollback(err)
 	}
 	t.options = tunOptions
-	return t.updateRoutes()
+	return nil
 }
 
 func (t *NativeTun) updateRoutes() error {
-	if t.options.FileDescriptor != 0 {
+	return t.updateRoutesFor(t.options, nil)
+}
+
+func (t *NativeTun) updateRoutesFor(options Options, undo *optionUpdateUndo) error {
+	if options.FileDescriptor != 0 {
 		return nil
 	}
-	routeRanges, err := t.options.BuildAutoRouteRanges(false)
+	routeRanges, err := options.BuildAutoRouteRanges(false)
 	if err != nil {
 		return err
 	}
 	var routes []darwinRoute
 	if len(routeRanges) > 0 {
-		tunInterface, err := net.InterfaceByName(t.options.Name)
+		tunInterface, err := darwinInterfaceByName(options.Name)
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
+		gateway4, gateway6 := options.Inet4GatewayAddr(), options.Inet6GatewayAddr()
 		routes = common.Map(common.Uniq(routeRanges), func(destination netip.Prefix) darwinRoute {
 			gateway := gateway4
 			if destination.Addr().Is6() {
 				gateway = gateway6
 			}
-			return darwinRoute{destination: destination, gateway: gateway, interfaceIndex: tunInterface.Index, scoped: t.options.InterfaceScope}
+			return darwinRoute{destination: destination, gateway: gateway, interfaceIndex: tunInterface.Index, scoped: options.InterfaceScope}
 		})
 	}
-	removed := difference(t.routes, routes)
-	added := difference(routes, t.routes)
-	err = removeDarwinRoutes(removed)
-	if err != nil {
-		return err
+	oldRoutes := append([]darwinRoute(nil), t.routes...)
+	removed := difference(oldRoutes, routes)
+	added := difference(routes, oldRoutes)
+	if undo != nil {
+		snapshot := append([]darwinRoute(nil), oldRoutes...)
+		undo.push(func() error {
+			t.routes = snapshot
+			return nil
+		})
 	}
-	t.routes = difference(t.routes, removed)
+	for _, entry := range removed {
+		err = darwinRouteExec(entry, unix.RTM_DELETE)
+		if err != nil && !errors.Is(err, unix.ESRCH) {
+			return E.Cause(err, "delete route: ", entry.destination)
+		}
+		if err == nil && undo != nil {
+			removedEntry := entry
+			undo.push(func() error {
+				restoreErr := darwinRouteExec(removedEntry, unix.RTM_ADD)
+				if restoreErr != nil && !errors.Is(restoreErr, unix.EEXIST) {
+					return E.Cause(restoreErr, "rollback add route: ", removedEntry.destination)
+				}
+				return nil
+			})
+		}
+	}
+	t.routes = difference(oldRoutes, removed)
 	for _, entry := range added {
-		err = entry.exec(unix.RTM_ADD)
+		err = darwinRouteExec(entry, unix.RTM_ADD)
 		if errors.Is(err, unix.EEXIST) {
-			err = entry.exec(unix.RTM_DELETE)
+			err = darwinRouteExec(entry, unix.RTM_DELETE)
 			if err != nil {
 				return E.Cause(err, "remove existing route: ", entry.destination)
 			}
-			err = entry.exec(unix.RTM_ADD)
+			err = darwinRouteExec(entry, unix.RTM_ADD)
 		}
 		if err != nil {
 			return E.Cause(err, "add route: ", entry.destination)
 		}
+		if undo != nil {
+			addedEntry := entry
+			undo.push(func() error {
+				restoreErr := darwinRouteExec(addedEntry, unix.RTM_DELETE)
+				if restoreErr != nil && !errors.Is(restoreErr, unix.ESRCH) {
+					return E.Cause(restoreErr, "rollback delete route: ", addedEntry.destination)
+				}
+				return nil
+			})
+		}
 		t.routes = append(t.routes, entry)
 	}
 	if len(removed)+len(added) > 0 {
-		flushDNSCache()
+		darwinFlushDNSCache()
 	}
 	return nil
 }

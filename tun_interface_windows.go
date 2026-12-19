@@ -29,16 +29,24 @@ func routeFamilies(routeRanges []netip.Prefix) []winipcfg.AddressFamily {
 
 func (t *NativeTun) enforceInterfaceOptions(tunInterface winipcfg.LUID) {
 	t.interfaceAccess.Lock()
+	families := append([]winipcfg.AddressFamily(nil), t.routeFamilies...)
+	options := t.options
+	t.interfaceAccess.Unlock()
+	t.enforceInterfaceOptionsFor(tunInterface, families, options)
+}
+
+func (t *NativeTun) enforceInterfaceOptionsFor(tunInterface winipcfg.LUID, families []winipcfg.AddressFamily, options Options) {
+	t.interfaceAccess.Lock()
 	defer t.interfaceAccess.Unlock()
 	if t.close.Load() == 1 {
 		return
 	}
-	defaultInterface := t.options.InterfaceMonitor.DefaultInterface()
-	for _, family := range t.routeFamilies {
+	defaultInterface := options.InterfaceMonitor.DefaultInterface()
+	for _, family := range families {
 		rows, err := winipcfg.GetIPInterfaceTable(family)
 		if err != nil {
-			if t.options.Logger != nil {
-				t.options.Logger.Error(E.Cause(err, "list ", addressFamilyName(family), " interfaces"))
+			if options.Logger != nil {
+				options.Logger.Error(E.Cause(err, "list ", addressFamilyName(family), " interfaces"))
 			}
 			continue
 		}
@@ -59,11 +67,11 @@ func (t *NativeTun) enforceInterfaceOptions(tunInterface winipcfg.LUID) {
 				tunRow.Metric = 0
 				err = tunRow.Set()
 				if err != nil {
-					if t.options.Logger != nil {
-						t.options.Logger.Error(E.Cause(err, "restore ", addressFamilyName(family), " default route options of TUN"))
+					if options.Logger != nil {
+						options.Logger.Error(E.Cause(err, "restore ", addressFamilyName(family), " default route options of TUN"))
 					}
-				} else if t.options.Logger != nil {
-					t.options.Logger.Info("restored ", addressFamilyName(family), " default route options of TUN (disable default routes: ",
+				} else if options.Logger != nil {
+					options.Logger.Info("restored ", addressFamilyName(family), " default route options of TUN (disable default routes: ",
 						row.DisableDefaultRoutes, ", automatic metric: ", row.UseAutomaticMetric, ", metric: ", row.Metric, ")")
 				}
 				continue
@@ -76,8 +84,8 @@ func (t *NativeTun) enforceInterfaceOptions(tunInterface winipcfg.LUID) {
 			key := interfaceFamily{luid: row.InterfaceLUID, family: family}
 			if row.ForwardingEnabled && defaultInterface != nil && row.InterfaceIndex == uint32(defaultInterface.Index) && !slices.Contains(t.forwardingWarned, key) {
 				t.forwardingWarned = append(t.forwardingWarned, key)
-				if t.options.Logger != nil {
-					t.options.Logger.Warn(addressFamilyName(family), " forwarding is enabled on ", defaultInterface.Name,
+				if options.Logger != nil {
+					options.Logger.Warn(addressFamilyName(family), " forwarding is enabled on ", defaultInterface.Name,
 						", which makes Windows ignore interface binding and route outbound connections back into the TUN; ",
 						"if it is enabled by Mobile Hotspot or Internet Connection Sharing, share the TUN interface instead")
 				}
@@ -99,13 +107,13 @@ func (t *NativeTun) enforceInterfaceOptions(tunInterface winipcfg.LUID) {
 			updateRow.WeakHostSend = false
 			err = updateRow.Set()
 			if err != nil {
-				if t.options.Logger != nil {
-					t.options.Logger.Error(E.Cause(err, "disable ", addressFamilyName(family), " weak host send on ", interfaceName))
+				if options.Logger != nil {
+					options.Logger.Error(E.Cause(err, "disable ", addressFamilyName(family), " weak host send on ", interfaceName))
 				}
 				continue
 			}
-			if t.options.Logger != nil {
-				t.options.Logger.Info("disabled ", addressFamilyName(family), " weak host send on ", interfaceName,
+			if options.Logger != nil {
+				options.Logger.Info("disabled ", addressFamilyName(family), " weak host send on ", interfaceName,
 					", as it makes Windows ignore interface binding")
 			}
 		}

@@ -1,0 +1,411 @@
+//go:build linux
+
+package tun
+
+import (
+	"errors"
+	"net/netip"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/sagernet/netlink"
+	"go4.org/netipx"
+	"golang.org/x/sys/unix"
+)
+
+// linuxUpdateFake is an in-memory netlink model. It lets the Linux option transaction's failure
+// injection and rollback behaviour run without CAP_NET_ADMIN or a real TUN device.
+type linuxUpdateFake struct {
+	access    sync.Mutex
+	link      netlink.Link
+	routes    []linuxRoute
+	rules     []netlink.Rule
+	addresses []netip.Prefix
+	failOp    string
+	failCount int
+}
+
+var errInjectedLinuxUpdate = errors.New("injected netlink update failure")
+
+func newLinuxUpdateFake(t *testing.T) *linuxUpdateFake {
+	t.Helper()
+	fake := &linuxUpdateFake{link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "tun0"}}}
+	oldLink, oldRuleDel, oldRuleAdd := linuxLinkByName, linuxRuleDel, linuxRuleAdd
+	oldRuleList := linuxRuleList
+	oldRouteAdd, oldRouteDel, oldRouteList := linuxRouteAdd, linuxRouteDel, linuxRouteListFiltered
+	oldAddrAdd, oldAddrDel, oldAddrList := linuxAddrAdd, linuxAddrDel, linuxAddrList
+	linuxLinkByName = func(string) (netlink.Link, error) { return fake.link, nil }
+	linuxRuleList = fake.ruleList
+	linuxRuleDel = fake.ruleDel
+	linuxRuleAdd = fake.ruleAdd
+	linuxRouteAdd = fake.routeAdd
+	linuxRouteDel = fake.routeDel
+	linuxRouteListFiltered = fake.routeListFiltered
+	linuxAddrAdd = fake.addrAdd
+	linuxAddrDel = fake.addrDel
+	linuxAddrList = fake.addrList
+	t.Cleanup(func() {
+		linuxLinkByName, linuxRuleDel, linuxRuleAdd = oldLink, oldRuleDel, oldRuleAdd
+		linuxRuleList = oldRuleList
+		linuxRouteAdd, linuxRouteDel, linuxRouteListFiltered = oldRouteAdd, oldRouteDel, oldRouteList
+		linuxAddrAdd, linuxAddrDel, linuxAddrList = oldAddrAdd, oldAddrDel, oldAddrList
+	})
+	return fake
+}
+
+func (f *linuxUpdateFake) failNext(operation string) {
+	f.access.Lock()
+	f.failOp = operation
+	f.failCount = 1
+	f.access.Unlock()
+}
+
+func (f *linuxUpdateFake) maybeFail(operation string) error {
+	if f.failOp == operation && f.failCount > 0 {
+		f.failCount--
+		return errInjectedLinuxUpdate
+	}
+	return nil
+}
+
+func (f *linuxUpdateFake) seed(options Options) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	var err error
+	f.routes, err = options.routes(f.link)
+	if err != nil {
+		panic(err)
+	}
+	f.rules = f.rules[:0]
+	for _, rule := range options.rules() {
+		f.rules = append(f.rules, *rule)
+	}
+	f.addresses = append(f.addresses[:0], options.Inet4Address...)
+	f.addresses = append(f.addresses, options.Inet6Address...)
+}
+
+func (f *linuxUpdateFake) matches(options Options) error {
+	wantRoutes, err := options.routes(f.link)
+	if err != nil {
+		return err
+	}
+	f.access.Lock()
+	defer f.access.Unlock()
+	if len(f.routes) != len(wantRoutes) {
+		return errors.New("route count differs from desired options")
+	}
+	for _, want := range wantRoutes {
+		found := false
+		for _, got := range f.routes {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("route table differs from desired options")
+		}
+	}
+	wantRules := options.rules()
+	if len(f.rules) != len(wantRules) {
+		return errors.New("rule count differs from desired options")
+	}
+	for _, want := range wantRules {
+		found := false
+		for index := range f.rules {
+			if reflect.DeepEqual(f.rules[index], *want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("rule set differs from desired options")
+		}
+	}
+	var wantAddresses []netip.Prefix
+	wantAddresses = append(wantAddresses, options.Inet4Address...)
+	wantAddresses = append(wantAddresses, options.Inet6Address...)
+	if len(f.addresses) != len(wantAddresses) {
+		return errors.New("address set differs from desired options")
+	}
+	for _, want := range wantAddresses {
+		found := false
+		for _, got := range f.addresses {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("address set differs from desired options")
+		}
+	}
+	return nil
+}
+
+func (f *linuxUpdateFake) ruleDel(rule *netlink.Rule) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("ruleDel"); err != nil {
+		return err
+	}
+	for index := range f.rules {
+		if reflect.DeepEqual(f.rules[index], *rule) {
+			f.rules = append(f.rules[:index], f.rules[index+1:]...)
+			return nil
+		}
+	}
+	// unsetRules deletes AutoRoute rules by identity (family + priority) only.
+	for index := range f.rules {
+		if f.rules[index].Family == rule.Family && f.rules[index].Priority == rule.Priority {
+			f.rules = append(f.rules[:index], f.rules[index+1:]...)
+			return nil
+		}
+	}
+	return unix.ENOENT
+}
+
+func (f *linuxUpdateFake) ruleList(_ int) ([]netlink.Rule, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	return append([]netlink.Rule(nil), f.rules...), nil
+}
+
+func (f *linuxUpdateFake) ruleAdd(rule *netlink.Rule) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("ruleAdd"); err != nil {
+		return err
+	}
+	for index := range f.rules {
+		if reflect.DeepEqual(f.rules[index], *rule) {
+			return unix.EEXIST
+		}
+	}
+	f.rules = append(f.rules, *rule)
+	return nil
+}
+
+func linuxRouteFromNetlink(route *netlink.Route) linuxRoute {
+	var destination netip.Prefix
+	if route.Dst == nil {
+		destination, _ = netipx.FromStdIPNet(defaultDestination(route.Family))
+	} else {
+		destination, _ = netipx.FromStdIPNet(route.Dst)
+	}
+	gateway, _ := netipx.FromStdIP(route.Gw)
+	return linuxRoute{destination: destination, gateway: gateway, linkIndex: route.LinkIndex, table: route.Table}
+}
+
+func (f *linuxUpdateFake) routeAdd(route *netlink.Route) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("routeAdd"); err != nil {
+		return err
+	}
+	converted := linuxRouteFromNetlink(route)
+	for _, existing := range f.routes {
+		if existing == converted {
+			return unix.EEXIST
+		}
+	}
+	f.routes = append(f.routes, converted)
+	return nil
+}
+
+func (f *linuxUpdateFake) routeDel(route *netlink.Route) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("routeDel"); err != nil {
+		return err
+	}
+	converted := linuxRouteFromNetlink(route)
+	for index := range f.routes {
+		if f.routes[index] == converted {
+			f.routes = append(f.routes[:index], f.routes[index+1:]...)
+			return nil
+		}
+	}
+	return unix.ESRCH
+}
+
+func (f *linuxUpdateFake) routeListFiltered(_ int, filter *netlink.Route, _ uint64) ([]netlink.Route, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	var result []netlink.Route
+	for _, route := range f.routes {
+		if route.table != filter.Table || route.linkIndex != filter.LinkIndex {
+			continue
+		}
+		converted := route.netlinkRoute()
+		converted.Table = route.table
+		converted.LinkIndex = route.linkIndex
+		result = append(result, *converted)
+	}
+	return result, nil
+}
+
+func prefixFromNetlinkAddress(address *netlink.Addr) netip.Prefix {
+	prefix, _ := netipx.FromStdIPNet(address.IPNet)
+	return prefix
+}
+
+func (f *linuxUpdateFake) addrAdd(_ netlink.Link, address *netlink.Addr) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("addrAdd"); err != nil {
+		return err
+	}
+	prefix := prefixFromNetlinkAddress(address)
+	for _, existing := range f.addresses {
+		if existing == prefix {
+			return unix.EEXIST
+		}
+	}
+	f.addresses = append(f.addresses, prefix)
+	return nil
+}
+
+func (f *linuxUpdateFake) addrDel(_ netlink.Link, address *netlink.Addr) error {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if err := f.maybeFail("addrDel"); err != nil {
+		return err
+	}
+	prefix := prefixFromNetlinkAddress(address)
+	for index := range f.addresses {
+		if f.addresses[index] == prefix {
+			f.addresses = append(f.addresses[:index], f.addresses[index+1:]...)
+			return nil
+		}
+	}
+	return unix.EADDRNOTAVAIL
+}
+
+func (f *linuxUpdateFake) addrList(_ netlink.Link, _ int) ([]netlink.Addr, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	result := make([]netlink.Addr, 0, len(f.addresses))
+	for _, prefix := range f.addresses {
+		result = append(result, netlink.Addr{IPNet: prefixToIPNet(prefix)})
+	}
+	return result, nil
+}
+
+func linuxUpdateOptionsPair() (Options, Options) {
+	previous := Options{
+		Name:               "tun0",
+		MTU:                1500,
+		Inet4Address:       []netip.Prefix{netip.MustParsePrefix("10.0.0.1/30")},
+		Inet6Address:       []netip.Prefix{netip.MustParsePrefix("fd00::1/126")},
+		AutoRoute:          true,
+		DNSMode:            DNSModeDisabled,
+		IPRoute2TableIndex: 2022,
+		IPRoute2RuleIndex:  9000,
+	}
+	next := previous
+	next.Inet4Address = []netip.Prefix{netip.MustParsePrefix("10.0.1.1/30")}
+	next.Inet4RouteAddress = []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	next.IncludeInterface = []string{"eth0"}
+	return previous, next
+}
+
+func TestLinuxUpdateOptionsCloseAfterFailureCleansPreviousStateOnly(t *testing.T) {
+	previous, next := linuxUpdateOptionsPair()
+	fake := newLinuxUpdateFake(t)
+	fake.seed(previous)
+	native := &NativeTun{options: previous}
+	fake.failNext("routeAdd")
+	if err := native.UpdateOptions(next); err == nil {
+		t.Fatal("UpdateOptions succeeded despite injected routeAdd failure")
+	}
+	if err := fake.matches(previous); err != nil {
+		t.Fatalf("failure did not restore the previous state: %v", err)
+	}
+	if err := native.Close(); err != nil {
+		t.Fatalf("Close after failed UpdateOptions: %v", err)
+	}
+	fake.access.Lock()
+	defer fake.access.Unlock()
+	if len(fake.addresses) != 0 || len(fake.routes) != 0 || len(fake.rules) != 0 {
+		t.Fatalf("Close after failed update left addresses=%d routes=%d rules=%d", len(fake.addresses), len(fake.routes), len(fake.rules))
+	}
+}
+
+func TestLinuxUpdateOptionsFailureRollsBackAndSameValueRetryConverges(t *testing.T) {
+	previous, next := linuxUpdateOptionsPair()
+	for _, operation := range []string{"ruleDel", "routeDel", "addrDel", "addrAdd", "routeAdd", "ruleAdd"} {
+		t.Run(operation, func(t *testing.T) {
+			fake := newLinuxUpdateFake(t)
+			fake.seed(previous)
+			native := &NativeTun{options: previous}
+			// Confirm the transition actually exercises every stage we inject at.
+			oldRules, newRules := previous.rules(), next.rules()
+			if operation == "ruleDel" && len(ruleDifference(oldRules, newRules)) == 0 {
+				t.Fatal("precondition: no rule deletion in the test transition")
+			}
+			if operation == "ruleAdd" && len(ruleDifference(newRules, oldRules)) == 0 {
+				t.Fatal("precondition: no rule addition in the test transition")
+			}
+			fake.failNext(operation)
+			err := native.UpdateOptions(next)
+			if err == nil {
+				t.Fatalf("UpdateOptions returned nil although %s was injected to fail", operation)
+			}
+			if !errors.Is(err, errInjectedLinuxUpdate) {
+				t.Fatalf("UpdateOptions error %v does not wrap the injected cause", err)
+			}
+			if !reflect.DeepEqual(native.options, previous) {
+				t.Fatal("a failed UpdateOptions published the unapplied target into t.options")
+			}
+			if err = fake.matches(previous); err != nil {
+				t.Fatalf("failed UpdateOptions left partial state: %v", err)
+			}
+
+			// The caller retries the exact same arguments. It must replay the whole transition and
+			// end with both the kernel model and the cache equal to the target.
+			if err = native.UpdateOptions(next); err != nil {
+				t.Fatalf("same-value retry after %s failure: %v", operation, err)
+			}
+			if !reflect.DeepEqual(native.options, next) {
+				t.Fatal("successful retry did not publish the target options")
+			}
+			if err = fake.matches(next); err != nil {
+				t.Fatalf("same-value retry did not converge to the target: %v", err)
+			}
+			// Repeating the same arguments again is a successful no-op.
+			if err = native.UpdateOptions(next); err != nil {
+				t.Fatalf("idempotent UpdateOptions: %v", err)
+			}
+			if err = fake.matches(next); err != nil {
+				t.Fatalf("idempotent UpdateOptions changed state: %v", err)
+			}
+		})
+	}
+}
+
+// Even if a rollback action itself fails, the retry uses idempotent add/delete tolerance and a
+// full old -> target replay instead of asking for a diff against an unpublished target.
+func TestLinuxUpdateOptionsRetryAfterRollbackFailureConverges(t *testing.T) {
+	previous, next := linuxUpdateOptionsPair()
+	fake := newLinuxUpdateFake(t)
+	fake.seed(previous)
+	native := &NativeTun{options: previous}
+	fake.access.Lock()
+	fake.failOp = "ruleAdd"
+	fake.failCount = 2 // one target-rule failure plus one restore-rule failure during rollback
+	fake.access.Unlock()
+	if err := native.UpdateOptions(next); err == nil {
+		t.Fatal("UpdateOptions succeeded despite the injected failure")
+	}
+	if !reflect.DeepEqual(native.options, previous) {
+		t.Fatal("failed UpdateOptions published the target")
+	}
+	if err := native.UpdateOptions(next); err != nil {
+		t.Fatalf("retry after rollback failure: %v", err)
+	}
+	if err := fake.matches(next); err != nil {
+		t.Fatalf("retry after rollback failure did not converge: %v", err)
+	}
+}
