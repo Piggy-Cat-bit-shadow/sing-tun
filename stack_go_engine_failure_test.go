@@ -33,6 +33,7 @@ import (
 	"errors"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -52,12 +53,14 @@ var (
 // test can put Close and the failure return in a known order instead of racing them.
 type goFailureGate struct {
 	reached chan struct{}
+	both    chan struct{}
 	release chan struct{}
+	arrived atomic.Int32
 	once    sync.Once
 }
 
 func newGoFailureGate() *goFailureGate {
-	return &goFailureGate{reached: make(chan struct{}), release: make(chan struct{})}
+	return &goFailureGate{reached: make(chan struct{}), both: make(chan struct{}), release: make(chan struct{})}
 }
 
 // goFailureInjector is shared by every queue of one fixture: the failure is a property of the
@@ -104,6 +107,9 @@ func (o *goFailureIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (in
 	}
 	if gate != nil {
 		gate.once.Do(func() { close(gate.reached) })
+		if gate.arrived.Add(1) == 2 {
+			close(gate.both)
+		}
 		<-gate.release
 	}
 	return 0, false, readErr
@@ -361,12 +367,32 @@ func TestGoStackFailureRacingCloseIsNotReported(t *testing.T) {
 // Both engines reach the report, and exactly one notification is allowed: the once is per
 // stack, not per engine.
 func TestGoStackConcurrentEngineFailuresReportOnce(t *testing.T) {
+	gate := newGoFailureGate()
 	fixture := newGoFailureFixture(t, goFailureFixtureOptions{
 		engines:    2,
 		readAlways: errInjectedTunRead,
+		readGate:   gate,
 	})
 	fixture.start(t)
 	fixture.writePacket(t)
+
+	// MemoryTun has one engineWake token for its single shared queue, so one queued packet wakes
+	// at most one of the two engines this fixture forces over it. Wake the other one explicitly
+	// and hold both in the gate until both have reached the failed read: without this barrier the
+	// second engine usually stays parked in wait (the device reported nothing to it) and the
+	// 3-second exit assertion measured scheduler timing rather than the one-report contract.
+	select {
+	case <-gate.reached:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no engine reached the injected read")
+	}
+	fixture.device.engineWake.notify()
+	select {
+	case <-gate.both:
+	case <-time.After(3 * time.Second):
+		t.Fatal("both engines did not reach the injected read")
+	}
+	close(gate.release)
 
 	report := fixture.expectReport(t)
 	fixture.requireReason(t, report, errInjectedTunRead.Error())
