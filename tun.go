@@ -126,6 +126,10 @@ type Options struct {
 	// where only IPv4 UDP DNS is rewritten by the kernel: a DNS packet can arrive at the stack with
 	// its original destination and has to be rewritten there.
 	autoRedirectIPTablesDNS bool
+	// autoRedirectDNS is the live backend decision shared by an autoRedirect and a stack whose
+	// Options were copied before Start decided between nftables and iptables. The pointer survives
+	// Options' value copy, while autoRedirectIPTablesDNS is only its initial snapshot.
+	autoRedirectDNS *autoRedirectDNSMode
 
 	// For library usages.
 	EXP_DisableDNSHijack      bool

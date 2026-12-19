@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"runtime"
+	"sync"
 
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
@@ -49,6 +50,30 @@ type AutoRedirectOptions struct {
 	CustomRedirectListenerFD func() (int, error)
 	RouteAddressSet          func() (include []netip.Prefix, exclude []netip.Prefix, err error)
 	AndroidVPNService        bool
+}
+
+// autoRedirectDNSMode is the live answer to "does this stack have to rewrite DNS in userspace
+// because the iptables rule set is in charge?". A consumer copies Options by value before
+// autoRedirect.Start runs, so the bool snapshot it carries cannot follow a later nftables probe
+// failure and iptables fallback. The state pointer is copied with Options and remains attached
+// to the original struct, which is also the pointer autoRedirect mutates.
+type autoRedirectDNSMode struct {
+	access  sync.Mutex
+	options *Options
+}
+
+func (s *autoRedirectDNSMode) set(iptablesDNS bool) {
+	s.access.Lock()
+	if s.options != nil {
+		s.options.autoRedirectIPTablesDNS = iptablesDNS
+	}
+	s.access.Unlock()
+}
+
+func (s *autoRedirectDNSMode) current() bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.options != nil && s.options.autoRedirectIPTablesDNS
 }
 
 // netd's Fwmark owns bits 0-19 (netId, explicitlySelected, protectedFromVpn,

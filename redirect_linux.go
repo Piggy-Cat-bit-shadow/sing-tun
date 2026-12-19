@@ -26,21 +26,26 @@ import (
 )
 
 type autoRedirect struct {
-	tunOptions                   *Options
-	ctx                          context.Context
-	handler                      AutoRedirectHandler
-	logger                       logger.Logger
-	tableName                    string
-	networkMonitor               NetworkUpdateMonitor
-	ownedNetworkMonitor          bool
-	networkListener              *list.Element[NetworkUpdateCallback]
-	interfaceListener            *list.Element[DefaultInterfaceUpdateCallback]
-	interfaceFinder              control.InterfaceFinder
-	localAddresses               []netip.Prefix
-	customRedirectPortFunc       func() int
-	customRedirectPort           int
-	customRedirectListenerFD     func() (int, error)
-	customRedirectTransparent    bool
+	tunOptions                *Options
+	ctx                       context.Context
+	handler                   AutoRedirectHandler
+	logger                    logger.Logger
+	tableName                 string
+	networkMonitor            NetworkUpdateMonitor
+	ownedNetworkMonitor       bool
+	networkListener           *list.Element[NetworkUpdateCallback]
+	interfaceListener         *list.Element[DefaultInterfaceUpdateCallback]
+	interfaceFinder           control.InterfaceFinder
+	localAddresses            []netip.Prefix
+	customRedirectPortFunc    func() int
+	customRedirectPort        int
+	customRedirectListenerFD  func() (int, error)
+	customRedirectTransparent bool
+	dnsState                  *autoRedirectDNSMode
+	// probeNFTablesError, when non-nil, makes initializeBackend treat the nftables capability
+	// probe as failed after the real probe ran. Production leaves it nil; tests in a real netns
+	// use it to drive the iptables fallback on a kernel where nf_tables is available.
+	probeNFTablesError           error
 	routeAddressSet              func() ([]netip.Prefix, []netip.Prefix, error)
 	bypassRouteTableIndex        int
 	bypassRouteAccess            sync.Mutex
@@ -121,11 +126,27 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		return nil, E.New("auto_redirect marks must be distinct")
 	}
 	r.configureMarks(false)
-	// The stack is created before Start, so the backend has to be decided here for the stack's
-	// DNS rewrite to know which rule set will carry the DNS hijack. initializeBackend runs again
-	// in Start, where a nftables probe may still fall back to iptables.
-	r.tunOptions.autoRedirectIPTablesDNS = !r.useNFTables
+	// The stack is created from a value copy of Options before Start, so the initial snapshot is
+	// published here and the live decision is shared through the pointer copied with Options.
+	// initializeBackend runs again in Start, where a nftables probe may still fall back to
+	// iptables; publishBackendDNSMode updates both the snapshot and the shared state.
+	r.dnsState = &autoRedirectDNSMode{options: r.tunOptions}
+	r.tunOptions.autoRedirectDNS = r.dnsState
+	r.publishBackendDNSMode()
 	return r, nil
+}
+
+// publishBackendDNSMode is the single place that turns the selected backend into both the
+// Options snapshot and the live state read by a stack handler built before Start. Calling it as
+// soon as initializeBackend chooses a fallback keeps the handler truthful even if a later step
+// of Start fails.
+func (r *autoRedirect) publishBackendDNSMode() {
+	iptablesDNS := !r.useNFTables
+	if r.dnsState != nil {
+		r.dnsState.set(iptablesDNS)
+		return
+	}
+	r.tunOptions.autoRedirectIPTablesDNS = iptablesDNS
 }
 
 type routeAddresses struct {
@@ -186,7 +207,7 @@ func (r *autoRedirect) Start() error {
 	if err != nil {
 		return err
 	}
-	r.tunOptions.autoRedirectIPTablesDNS = !r.useNFTables
+	r.publishBackendDNSMode()
 	var addresses routeAddresses
 	if r.hasAddressFilter() {
 		addresses, err = r.loadRouteAddressSets()
@@ -360,6 +381,9 @@ func (r *autoRedirect) initializeBackend() error {
 	}
 	if r.useNFTables {
 		err = runInNetworkNamespace(r.tunOptions.NetNs, r.initializeNFTables)
+		if err == nil && r.probeNFTablesError != nil {
+			err = r.probeNFTablesError
+		}
 		if err != nil {
 			_, lookErr := exec.LookPath("iptables")
 			if r.tunOptions.NetNs != "" || r.tunOptions.ExcludeMPTCP || lookErr != nil {
@@ -367,6 +391,10 @@ func (r *autoRedirect) initializeBackend() error {
 			}
 			r.logger.Warn("nftables not available, fallback to iptables: ", err)
 			r.useNFTables = false
+			// The stack handler was built from an Options copy before Start. Publish the
+			// fallback immediately, so even a later failure in this Start cannot leave that
+			// handler believing the nftables rules will rewrite IPv6 DNS.
+			r.publishBackendDNSMode()
 		}
 	}
 	if len(r.tunOptions.Inet4Address) > 0 {

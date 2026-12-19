@@ -63,9 +63,35 @@ func isIPTablesDNSHijackSource(source netip.Addr, tunOptions *Options, interface
 }
 
 func wrapStackHandler(options StackOptions) (Handler, error) {
-	if (runtime.GOOS != "linux" && runtime.GOOS != "android") ||
-		(!options.TunOptions.autoRedirectIPTablesDNS && !(runtime.GOOS == "android" && options.TunOptions.AutoRedirectMarkMode)) ||
-		options.TunOptions.DNSModeOrDefault() != DNSModeHijack {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		return options.Handler, nil
+	}
+	if options.TunOptions.DNSModeOrDefault() != DNSModeHijack {
+		return options.Handler, nil
+	}
+	dnsState := options.TunOptions.autoRedirectDNS
+	legacyWrap := options.TunOptions.autoRedirectIPTablesDNS ||
+		(runtime.GOOS == "android" && options.TunOptions.AutoRedirectMarkMode)
+	deferred := false
+	if dnsState != nil {
+		// An autoRedirect exists. Before Start's probe its snapshot says nftables, but Start can
+		// still fall back to iptables. Keep a handler that follows the live decision instead of
+		// freezing the snapshot into the already-built stack.
+		if !dnsState.current() && !legacyWrap {
+			deferred = true
+		}
+	} else if !legacyWrap {
+		return options.Handler, nil
+	}
+	if deferred && options.Handler == nil {
+		// No handler was configured. Do not turn nil into a dispatcher with a nil sink merely to
+		// keep a deferred wrapper alive before the backend decision.
+		return nil, nil
+	}
+	switch options.Handler.(type) {
+	case *dnsHijackHandler, *deferredDNSHijackHandler:
+		// NewStack must not wrap a handler that already came from this function, so a retry or a
+		// stack rebuilt from an updated Options keeps exactly one rewrite layer.
 		return options.Handler, nil
 	}
 	inet6DNS, err := options.TunOptions.Inet6DNSAddress()
@@ -75,12 +101,18 @@ func wrapStackHandler(options StackOptions) (Handler, error) {
 	if len(inet6DNS) == 0 {
 		return options.Handler, nil
 	}
-	return &dnsHijackHandler{
+	wrapped := &dnsHijackHandler{
 		Handler:         options.Handler,
 		tunOptions:      options.TunOptions,
 		interfaceFinder: options.InterfaceFinder,
 		dnsServer6:      inet6DNS[0],
-	}, nil
+		rewriteState:    dnsState,
+		rewriteAlways:   legacyWrap && (dnsState == nil || !dnsState.current()),
+	}
+	if deferred {
+		return &deferredDNSHijackHandler{dnsHijackHandler: wrapped}, nil
+	}
+	return wrapped, nil
 }
 
 type dnsHijackHandler struct {
@@ -88,9 +120,25 @@ type dnsHijackHandler struct {
 	tunOptions      Options
 	interfaceFinder control.InterfaceFinder
 	dnsServer6      netip.Addr
+	// rewriteState is the live iptables-DNS backend decision when autoRedirect owns this stack.
+	// rewriteAlways preserves the legacy opt-in gate for callers outside autoRedirect (Android
+	// mark mode and tests that set autoRedirectIPTablesDNS directly).
+	rewriteState  *autoRedirectDNSMode
+	rewriteAlways bool
+}
+
+// deferredDNSHijackHandler is the pre-Start shape of the wrapper when nftables is the initial
+// choice. It is deliberately a distinct type from *dnsHijackHandler while the snapshot says
+// nftables, yet it still owns the rewrite state, so a later fallback activates the same single
+// rewrite layer without rebuilding the stack. Its methods are the embedded handler's methods.
+type deferredDNSHijackHandler struct {
+	*dnsHijackHandler
 }
 
 func (h *dnsHijackHandler) shouldRewrite(network uint8, source netip.Addr, destination netip.AddrPort) bool {
+	if !h.rewriteAlways && h.rewriteState != nil && !h.rewriteState.current() {
+		return false
+	}
 	if (network != uint8(header.TCPProtocolNumber) && network != uint8(header.UDPProtocolNumber)) || destination.Port() != 53 {
 		return false
 	}
