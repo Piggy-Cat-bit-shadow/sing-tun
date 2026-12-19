@@ -65,12 +65,28 @@ func NewDefaultInterfaceMonitor(networkMonitor NetworkUpdateMonitor, logger logg
 }
 
 func (m *defaultInterfaceMonitor) Start() error {
-	element := m.networkMonitor.RegisterCallback(m.delayCheckUpdate)
 	m.access.Lock()
 	if m.closed {
 		m.access.Unlock()
-		m.networkMonitor.UnregisterCallback(element)
 		return os.ErrClosed
+	}
+	if m.element != nil {
+		// Start is idempotent: registering the same callback twice made Close unregister only the
+		// last element and left the first registration (and the callback's receiver) installed.
+		m.access.Unlock()
+		return nil
+	}
+	m.access.Unlock()
+	element := m.networkMonitor.RegisterCallback(m.delayCheckUpdate)
+	m.access.Lock()
+	if m.closed || m.element != nil {
+		closed := m.closed
+		m.access.Unlock()
+		m.networkMonitor.UnregisterCallback(element)
+		if closed {
+			return os.ErrClosed
+		}
+		return nil
 	}
 	m.element = element
 	m.access.Unlock()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +57,124 @@ func (f *closeTestInterfaceFinder) RegisterInterfaceUpdateCallback(callback cont
 }
 
 func (f *closeTestInterfaceFinder) UnregisterInterfaceUpdateCallback(element *list.Element[control.InterfaceUpdateCallback]) {
+}
+
+type recordingNetworkMonitor struct {
+	access    sync.Mutex
+	callbacks list.List[NetworkUpdateCallback]
+}
+
+func (m *recordingNetworkMonitor) Start() error { return nil }
+func (m *recordingNetworkMonitor) Close() error { return nil }
+
+func (m *recordingNetworkMonitor) RegisterCallback(callback NetworkUpdateCallback) *list.Element[NetworkUpdateCallback] {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return m.callbacks.PushBack(callback)
+}
+
+func (m *recordingNetworkMonitor) UnregisterCallback(element *list.Element[NetworkUpdateCallback]) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	m.callbacks.Remove(element)
+}
+
+func (m *recordingNetworkMonitor) count() int {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return len(m.callbacks.Array())
+}
+
+// Starting the default monitor twice must not register the network callback twice: Close only has
+// one element to unregister, so the first registration used to stay installed forever.
+func TestDefaultInterfaceMonitorStartIsIdempotent(t *testing.T) {
+	watcher := &recordingNetworkMonitor{}
+	monitor, err := NewDefaultInterfaceMonitor(watcher, logger.NOP(), DefaultInterfaceMonitorOptions{
+		InterfaceFinder: &closeTestInterfaceFinder{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = monitor.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err = monitor.Start(); err != nil {
+		t.Fatalf("duplicate Start returned %v, want nil", err)
+	}
+	if got := watcher.count(); got != 1 {
+		t.Fatalf("after two Starts the network monitor has %d callbacks, want 1", got)
+	}
+	if err = monitor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := watcher.count(); got != 0 {
+		t.Fatalf("%d network callbacks remain after double Start then Close", got)
+	}
+	if err = monitor.Start(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Start after Close returned %v, want os.ErrClosed", err)
+	}
+	if got := watcher.count(); got != 0 {
+		t.Fatalf("Start after Close registered %d callback(s)", got)
+	}
+}
+
+func TestDefaultInterfaceMonitorConcurrentStartRegistersOnce(t *testing.T) {
+	watcher := &recordingNetworkMonitor{}
+	monitor, err := NewDefaultInterfaceMonitor(watcher, logger.NOP(), DefaultInterfaceMonitorOptions{
+		InterfaceFinder: &closeTestInterfaceFinder{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waitGroup sync.WaitGroup
+	for range 8 {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			_ = monitor.Start()
+		}()
+	}
+	waitGroup.Wait()
+	if got := watcher.count(); got != 1 {
+		t.Fatalf("after 8 concurrent Starts the network monitor has %d callbacks, want 1", got)
+	}
+	if err = monitor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := watcher.count(); got != 0 {
+		t.Fatalf("%d network callbacks remain after concurrent Start then Close", got)
+	}
+}
+
+func TestDefaultInterfaceMonitorStartCloseRaceLeavesNoCallback(t *testing.T) {
+	for range 20 {
+		watcher := &recordingNetworkMonitor{}
+		monitor, err := NewDefaultInterfaceMonitor(watcher, logger.NOP(), DefaultInterfaceMonitorOptions{
+			InterfaceFinder: &closeTestInterfaceFinder{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var waitGroup sync.WaitGroup
+		for range 4 {
+			waitGroup.Add(2)
+			go func() {
+				defer waitGroup.Done()
+				_ = monitor.Start()
+			}()
+			go func() {
+				defer waitGroup.Done()
+				_ = monitor.Close()
+			}()
+		}
+		waitGroup.Wait()
+		if err = monitor.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := watcher.count(); got != 0 {
+			t.Fatalf("Start/Close race left %d network callbacks installed", got)
+		}
+	}
 }
 
 // TestDefaultInterfaceMonitorCloseStopsPendingUpdate pins the Close contract: a
