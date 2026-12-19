@@ -267,6 +267,79 @@ func TestUDPHeaderPayloadRespectsDeclaredLength(t *testing.T) {
 	}
 }
 
+func buildShortUDPHeaderPacket(t *testing.T, ipv6 bool, source, destination netip.AddrPort, payloadLength int) []byte {
+	t.Helper()
+	if ipv6 {
+		packet := make([]byte, header.IPv6MinimumSize+payloadLength)
+		ipHdr := header.IPv6(packet)
+		ipHdr.Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(payloadLength),
+			TransportProtocol: header.UDPProtocolNumber,
+			HopLimit:          64,
+			SrcAddr:           source.Addr(),
+			DstAddr:           destination.Addr(),
+		})
+		for index := range payloadLength {
+			packet[header.IPv6MinimumSize+index] = byte(index)
+		}
+		return packet
+	}
+	packet := make([]byte, header.IPv4MinimumSize+payloadLength)
+	ipHdr := header.IPv4(packet)
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)),
+		ID:          8,
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     source.Addr(),
+		DstAddr:     destination.Addr(),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	for index := range payloadLength {
+		packet[header.IPv4MinimumSize+index] = byte(index)
+	}
+	return packet
+}
+
+// Invalid short UDP headers are rejected by IsValid without reading fields the packet does not
+// contain. Reading Length() in the error path used to panic for a 4- or 5-byte transport.
+func TestSystemUDPShortHeaderIsRejectedWithoutPanic(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		for _, payloadLength := range []int{0, 1, 4, 5, 7} {
+			name := "ipv4"
+			source := netip.MustParseAddrPort("10.0.0.2:40000")
+			destination := netip.MustParseAddrPort("93.184.216.34:443")
+			if ipv6 {
+				name = "ipv6"
+				source = netip.MustParseAddrPort("[fd00::2]:40000")
+				destination = netip.MustParseAddrPort("[2001:db8::9]:443")
+			}
+			t.Run(name+"-"+itoaReturn(payloadLength), func(t *testing.T) {
+				handler := newUDPLengthCaptureHandler()
+				system := newUDPReceiveSystem(t, handler)
+				packet := buildShortUDPHeaderPacket(t, ipv6, source, destination, payloadLength)
+				// Must return (false) safely; a panic fails the test as a crash.
+				if system.processPacket(packet) {
+					t.Fatal("an invalid short UDP header must not be written back")
+				}
+				handler.expectNoPayload(t)
+				if got := handler.sessions.Load(); got != 0 {
+					t.Fatalf("a %d-byte UDP transport opened %d NAT session(s)", payloadLength, got)
+				}
+				if ipv6 {
+					if err := system.processIPv6UDP(header.IPv6(packet), header.IPv6(packet).Payload()); err == nil {
+						t.Fatal("processIPv6UDP accepted a short UDP header")
+					}
+				} else {
+					if err := system.processIPv4UDP(header.IPv4(packet), header.IPv4(packet).Payload()); err == nil {
+						t.Fatal("processIPv4UDP accepted a short UDP header")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestParseForwardPacketTrimsUDPTransportToDeclaredLength(t *testing.T) {
 	source := netip.MustParseAddrPort("10.0.0.2:40000")
 	destination := netip.MustParseAddrPort("93.184.216.34:443")
