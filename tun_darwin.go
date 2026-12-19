@@ -647,11 +647,14 @@ func (t *NativeTun) updateRoutesFor(options Options, undo *optionUpdateUndo) err
 	for _, entry := range added {
 		err = darwinRouteExec(entry, unix.RTM_ADD)
 		if errors.Is(err, unix.EEXIST) {
-			err = darwinRouteExec(entry, unix.RTM_DELETE)
-			if err != nil {
-				return E.Cause(err, "remove existing route: ", entry.destination)
+			// Replace the existing route atomically. The old delete-then-add replacement lost the
+			// existing route when the re-add failed and had no rollback record for it. RTM_CHANGE
+			// leaves the existing route untouched if the kernel rejects the change.
+			err = darwinRouteExec(entry, unix.RTM_CHANGE)
+			if errors.Is(err, unix.ESRCH) {
+				// The existing route disappeared between ADD and CHANGE; add it fresh.
+				err = darwinRouteExec(entry, unix.RTM_ADD)
 			}
-			err = darwinRouteExec(entry, unix.RTM_ADD)
 		}
 		if err != nil {
 			return E.Cause(err, "add route: ", entry.destination)
@@ -702,7 +705,7 @@ func (r darwinRoute) exec(rtmType int) error {
 		Seq:     1,
 		Addrs:   make([]route.Addr, syscall.RTAX_NETMASK+1),
 	}
-	if rtmType == unix.RTM_ADD {
+	if rtmType == unix.RTM_ADD || rtmType == unix.RTM_CHANGE {
 		routeMessage.Flags |= unix.RTF_UP
 	}
 	if r.scoped {

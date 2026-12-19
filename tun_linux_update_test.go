@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -408,4 +409,161 @@ func TestLinuxUpdateOptionsRetryAfterRollbackFailureConverges(t *testing.T) {
 	if err := fake.matches(next); err != nil {
 		t.Fatalf("retry after rollback failure did not converge: %v", err)
 	}
+}
+
+func TestLinuxUpdateRollbackRestoresImplicitRoutes(t *testing.T) {
+	previous, next := linuxUpdateOptionsPair()
+	previous.Inet4Gateway = netip.MustParseAddr("10.0.0.2")
+	next.Inet4Gateway = previous.Inet4Gateway
+	routeAddress := []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	previous.Inet4RouteAddress = routeAddress
+	next.Inet4RouteAddress = routeAddress
+
+	fake := newLinuxUpdateFake(t)
+	fake.seed(previous)
+	oldRoutes, err := previous.routes(fake.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRoutes, err := next.routes(fake.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := slices.IndexFunc(oldRoutes, func(route linuxRoute) bool {
+		return route.destination.Addr().Is4() && slices.Contains(newRoutes, route)
+	})
+	if shared < 0 {
+		t.Fatal("precondition: fixture has no shared IPv4 route")
+	}
+	implied := oldRoutes[shared]
+	addedRoute := linuxRoute{
+		destination: next.Inet4Address[0].Masked(),
+		linkIndex:   fake.link.Attrs().Index,
+		table:       linuxMainRouteTable,
+	}
+	baseAdd, baseDel := linuxAddrAdd, linuxAddrDel
+	t.Cleanup(func() {
+		linuxAddrAdd, linuxAddrDel = baseAdd, baseDel
+	})
+	linuxAddrDel = func(link netlink.Link, address *netlink.Addr) error {
+		if err := baseDel(link, address); err != nil {
+			return err
+		}
+		fake.access.Lock()
+		defer fake.access.Unlock()
+		switch prefixFromNetlinkAddress(address) {
+		case previous.Inet4Address[0]:
+			// The kernel drops the connected/policy routes that depended on the last IPv4 address.
+			fake.routes = slices.DeleteFunc(fake.routes, func(route linuxRoute) bool { return route == implied })
+		case next.Inet4Address[0]:
+			fake.routes = slices.DeleteFunc(fake.routes, func(route linuxRoute) bool { return route == addedRoute })
+		}
+		return nil
+	}
+	linuxAddrAdd = func(link netlink.Link, address *netlink.Addr) error {
+		if err := baseAdd(link, address); err != nil {
+			return err
+		}
+		if prefixFromNetlinkAddress(address) == next.Inet4Address[0] {
+			fake.access.Lock()
+			if !slices.Contains(fake.routes, addedRoute) {
+				fake.routes = append(fake.routes, addedRoute)
+			}
+			fake.access.Unlock()
+		}
+		return nil
+	}
+	fake.failNext("routeAdd")
+	native := &NativeTun{options: previous}
+	if err = native.UpdateOptions(next); err == nil {
+		t.Fatal("expected injected routeAdd failure")
+	}
+	if err = fake.matches(previous); err != nil {
+		t.Fatalf("rollback did not restore the previous state including implicit routes: %v", err)
+	}
+	fake.access.Lock()
+	extraAfterFailure := slices.Contains(fake.routes, addedRoute)
+	fake.access.Unlock()
+	if extraAfterFailure {
+		t.Fatal("rollback left an implicitly added connected route behind")
+	}
+
+	// Same-value retry converges to the target (including the connected route of the new address).
+	if err = native.UpdateOptions(next); err != nil {
+		t.Fatalf("same-value retry: %v", err)
+	}
+	fake.access.Lock()
+	for _, wanted := range newRoutes {
+		if !slices.Contains(fake.routes, wanted) {
+			fake.access.Unlock()
+			t.Fatalf("retry did not install target route %v", wanted.destination)
+		}
+	}
+	hasConnected := slices.Contains(fake.routes, addedRoute)
+	fake.access.Unlock()
+	if !hasConnected {
+		t.Fatal("successful retry did not leave the new address's implicit route installed")
+	}
+	// Close removes the old route set and the connected route that belonged to its address.
+	if err = native.Close(); err != nil {
+		t.Fatalf("Close after recovered update: %v", err)
+	}
+	fake.access.Lock()
+	defer fake.access.Unlock()
+	if len(fake.addresses) != 0 || len(fake.routes) != 0 || len(fake.rules) != 0 {
+		t.Fatalf("Close left addresses=%d routes=%d rules=%d", len(fake.addresses), len(fake.routes), len(fake.rules))
+	}
+}
+
+func TestLinuxRestoreLinkRoutesRemovesExtraAndRestoresMissing(t *testing.T) {
+	previous, _ := linuxUpdateOptionsPair()
+	fake := newLinuxUpdateFake(t)
+	fake.seed(previous)
+	tables := []int{previous.IPRoute2TableIndex, linuxMainRouteTable, linuxLocalRouteTable}
+	snapshot, err := linuxSnapshotLinkRoutes(fake.link, tables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot) == 0 {
+		t.Fatal("precondition: empty route snapshot")
+	}
+	missing := snapshot[0]
+	extra := linuxRouteState{
+		destination: netip.MustParsePrefix("10.9.0.0/24"),
+		linkIndex:   fake.link.Attrs().Index,
+		table:       linuxMainRouteTable,
+	}
+	fake.access.Lock()
+	fake.routes = slices.DeleteFunc(fake.routes, func(route linuxRoute) bool {
+		return route.destination == missing.destination && route.table == missing.table
+	})
+	fake.routes = append(fake.routes, extra.netlinkRouteToLinuxRoute())
+	fake.access.Unlock()
+	if err = restoreLinuxLinkRoutes(fake.link, snapshot, tables); err != nil {
+		t.Fatalf("restore link routes: %v", err)
+	}
+	current, err := linuxSnapshotLinkRoutes(fake.link, tables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(current) != len(snapshot) {
+		t.Fatalf("restored route count = %d, want %d", len(current), len(snapshot))
+	}
+	for _, state := range snapshot {
+		if !slices.Contains(current, state) {
+			t.Fatalf("restore lost route %v", state.destination)
+		}
+	}
+	// A repeated restore is idempotent and does not duplicate routes.
+	if err = restoreLinuxLinkRoutes(fake.link, snapshot, tables); err != nil {
+		t.Fatalf("second restore link routes: %v", err)
+	}
+	current, _ = linuxSnapshotLinkRoutes(fake.link, tables)
+	if len(current) != len(snapshot) {
+		t.Fatalf("second restore route count = %d, want %d", len(current), len(snapshot))
+	}
+}
+
+func (s linuxRouteState) netlinkRouteToLinuxRoute() linuxRoute {
+	return linuxRouteFromNetlink(s.netlinkRoute())
 }

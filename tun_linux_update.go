@@ -155,6 +155,151 @@ func addLinuxRule(rule *netlink.Rule) (bool, error) {
 	return true, nil
 }
 
+// linuxRouteState is the full identity of one route as the kernel returned it. linuxRoute is the
+// desired-route vocabulary used to compute option diffs; this richer state is what an implicit
+// side effect (adding/removing an address makes the kernel add/remove connected and local routes,
+// and may drop policy-table routes when the last IPv4 address goes away) has to restore exactly.
+type linuxRouteState struct {
+	destination netip.Prefix
+	gateway     netip.Addr
+	source      netip.Prefix
+	linkIndex   int
+	table       int
+	family      int
+	protocol    netlink.RouteProtocol
+	scope       netlink.Scope
+	routeType   int
+	flags       int
+	priority    int
+	mtu         int
+	tos         int
+}
+
+func linuxRouteStateFromNetlink(route netlink.Route) linuxRouteState {
+	var destination netip.Prefix
+	if route.Dst == nil {
+		destination, _ = netipx.FromStdIPNet(defaultDestination(route.Family))
+	} else {
+		destination, _ = netipx.FromStdIPNet(route.Dst)
+	}
+	gateway, _ := netipx.FromStdIP(route.Gw)
+	var source netip.Prefix
+	if route.Src != nil {
+		source, _ = netipx.FromStdIPNet(route.Src)
+	}
+	return linuxRouteState{
+		destination: destination,
+		gateway:     gateway,
+		source:      source,
+		linkIndex:   route.LinkIndex,
+		table:       route.Table,
+		family:      route.Family,
+		protocol:    route.Protocol,
+		scope:       route.Scope,
+		routeType:   route.Type,
+		flags:       route.Flags,
+		priority:    route.Priority,
+		mtu:         route.MTU,
+		tos:         route.Tos,
+	}
+}
+
+func (s linuxRouteState) netlinkRoute() *netlink.Route {
+	route := &netlink.Route{
+		Dst:       prefixToIPNet(s.destination),
+		LinkIndex: s.linkIndex,
+		Table:     s.table,
+		Family:    s.family,
+		Protocol:  s.protocol,
+		Scope:     s.scope,
+		Type:      s.routeType,
+		Flags:     s.flags,
+		Priority:  s.priority,
+		MTU:       s.mtu,
+		Tos:       s.tos,
+	}
+	if s.gateway.IsValid() {
+		route.Gw = s.gateway.AsSlice()
+	}
+	if s.source.IsValid() {
+		route.Src = prefixToIPNet(s.source)
+	}
+	return route
+}
+
+const (
+	linuxMainRouteTable  = 254
+	linuxLocalRouteTable = 255
+)
+
+func linuxRouteStateTables(previous, next Options) []int {
+	var tables []int
+	for _, table := range []int{
+		previous.IPRoute2TableIndex,
+		next.IPRoute2TableIndex,
+		linuxMainRouteTable,
+		linuxLocalRouteTable,
+	} {
+		if table > 0 && !slices.Contains(tables, table) {
+			tables = append(tables, table)
+		}
+	}
+	return tables
+}
+
+func linuxSnapshotLinkRoutes(tunLink netlink.Link, tables []int) ([]linuxRouteState, error) {
+	linkIndex := tunLink.Attrs().Index
+	var states []linuxRouteState
+	for _, table := range tables {
+		filter := &netlink.Route{LinkIndex: linkIndex, Table: table}
+		routes, err := linuxRouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+		if err != nil {
+			return nil, E.Cause(err, "list route states")
+		}
+		for _, route := range routes {
+			state := linuxRouteStateFromNetlink(route)
+			if !slices.Contains(states, state) {
+				states = append(states, state)
+			}
+		}
+	}
+	return states, nil
+}
+
+// restoreLinuxLinkRoutes makes the link's route state equal to snapshot again after an address
+// mutation failed or was rolled back. Extra implicit routes (connected/local routes the kernel
+// created for an added address) are deleted, and missing routes (connected routes removed with an
+// address, plus policy routes dropped with the last IPv4 address) are explicitly re-added with
+// their original table/protocol/scope/type/link rather than hoping the kernel recreates them.
+func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, tables []int) error {
+	current, err := linuxSnapshotLinkRoutes(tunLink, tables)
+	if err != nil {
+		return err
+	}
+	var errs error
+	for _, state := range current {
+		if slices.Contains(snapshot, state) {
+			continue
+		}
+		if deleteErr := linuxRouteDel(state.netlinkRoute()); deleteErr != nil && !linuxMissing(deleteErr) {
+			errs = E.Errors(errs, E.Cause(deleteErr, "rollback delete implicit route ", state.destination))
+		}
+	}
+	current, err = linuxSnapshotLinkRoutes(tunLink, tables)
+	if err != nil {
+		return E.Errors(errs, err)
+	}
+	for _, state := range snapshot {
+		if slices.Contains(current, state) {
+			continue
+		}
+		if addErr := linuxRouteAdd(state.netlinkRoute()); addErr != nil && !linuxAlreadyExists(addErr) {
+			errs = E.Errors(errs, E.Cause(addErr, "rollback restore implicit route ", state.destination))
+		}
+	}
+	return errs
+}
+
 // applyLinuxOptionsUpdate applies one complete old -> next transition transactionally. Every
 // successful mutation registers its inverse before the next step can fail; a failure runs them
 // all and returns the original cause (joined with any rollback errors), leaving the previous
@@ -207,19 +352,31 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 		})
 	}
 
-	addressUndo, err := updateLinuxAddressesTracked(tunLink, oldAddresses, addresses)
+	routeStateTables := linuxRouteStateTables(previous, next)
+	routesBeforeAddress, err := linuxSnapshotLinkRoutes(tunLink, routeStateTables)
 	if err != nil {
+		return undo.rollback(err)
+	}
+	var addressUndo func() error
+	restoreAddressPhase := func() error {
+		var errs error
 		if addressUndo != nil {
-			if restoreErr := addressUndo(); restoreErr != nil {
-				return undo.rollback(E.Errors(err, restoreErr))
-			}
+			errs = E.Errors(errs, addressUndo())
+		}
+		errs = E.Errors(errs, restoreLinuxLinkRoutes(tunLink, routesBeforeAddress, routeStateTables))
+		return errs
+	}
+	addressUndo, err = updateLinuxAddressesTracked(tunLink, oldAddresses, addresses)
+	if err != nil {
+		if restoreErr := restoreAddressPhase(); restoreErr != nil {
+			return undo.rollback(E.Errors(err, restoreErr))
 		}
 		return undo.rollback(err)
 	}
-	undo.push(addressUndo)
-	refreshRoutes := len(routes) > 0 && len(difference(previous.Inet4Address, next.Inet4Address)) > 0
-	if refreshRoutes {
-		// Removing the last IPv4 address also drops the interface's IPv4 routes, including those in policy routing tables.
+	undo.push(restoreAddressPhase)
+	if !slices.Equal(oldAddresses, addresses) {
+		// Address replacement can drop the interface's routes, including those in policy routing
+		// tables. Re-read the actual table list before adding what the target is missing.
 		oldRoutes, err = installedRoutes(tunLink, next.IPRoute2TableIndex)
 		if err != nil {
 			return undo.rollback(err)
