@@ -251,12 +251,10 @@ func parsePreMatchPacket(packet []byte) (preMatchPacket, bool) {
 		}
 		udpHdr := header.UDP(transport)
 		udpLength := int(udpHdr.Length())
-		if udpLength < header.UDPMinimumSize {
+		if udpLength < header.UDPMinimumSize || udpLength > len(transport) {
 			return preMatchPacket{}, false
 		}
-		if udpLength < len(transport) {
-			transport = transport[:udpLength]
-		}
+		transport = transport[:udpLength]
 		parsed.source = netip.AddrPortFrom(source, udpHdr.SourcePort())
 		parsed.destination = netip.AddrPortFrom(destination, udpHdr.DestinationPort())
 		parsed.firstPacket = header.UDP(transport).Payload()

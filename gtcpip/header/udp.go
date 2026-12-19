@@ -90,7 +90,17 @@ func (b UDP) IsValid(pktSize int) bool {
 
 // Payload returns the data contained in the UDP datagram.
 func (b UDP) Payload() []byte {
-	return b[UDPMinimumSize:]
+	if len(b) < UDPMinimumSize {
+		return nil
+	}
+	length := int(b.Length())
+	if length < UDPMinimumSize {
+		return nil
+	}
+	if length > len(b) {
+		length = len(b)
+	}
+	return b[UDPMinimumSize:length]
 }
 
 // Checksum returns the "checksum" field of the UDP header.

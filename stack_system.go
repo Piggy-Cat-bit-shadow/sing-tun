@@ -976,8 +976,8 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 	if ipHdr.IsFragment() {
 		return E.New("ipv4: fragment dropped")
 	}
-	if len(udpHdr) < header.UDPMinimumSize {
-		return E.New("ipv4: udp: invalid packet")
+	if !udpHdr.IsValid(len(udpHdr)) {
+		return E.New("ipv4: udp: invalid length ", udpHdr.Length(), " for ", len(udpHdr), " IP payload bytes")
 	}
 	source := M.SocksaddrFrom(ipHdr.SourceAddr(), udpHdr.SourcePort())
 	destination := M.SocksaddrFrom(ipHdr.DestinationAddr(), udpHdr.DestinationPort())
@@ -989,8 +989,8 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 }
 
 func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
-	if len(udpHdr) < header.UDPMinimumSize {
-		return E.New("ipv6: udp: invalid packet")
+	if !udpHdr.IsValid(len(udpHdr)) {
+		return E.New("ipv6: udp: invalid length ", udpHdr.Length(), " for ", len(udpHdr), " IP payload bytes")
 	}
 	source := M.SocksaddrFrom(ipHdr.SourceAddr(), udpHdr.SourcePort())
 	destination := M.SocksaddrFrom(ipHdr.DestinationAddr(), udpHdr.DestinationPort())

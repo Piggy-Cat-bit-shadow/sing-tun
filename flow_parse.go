@@ -139,6 +139,16 @@ func (p *forwardPacket) parseTransport(payload []byte) {
 			return
 		}
 		udpHdr := header.UDP(payload)
+		udpLength := int(udpHdr.Length())
+		if udpLength < header.UDPMinimumSize {
+			return
+		}
+		if udpLength > len(payload) {
+			// The IP payload may legally carry padding after the UDP datagram, but a length that
+			// claims more than the IP supplied is a truncated header, not a flow.
+			return
+		}
+		p.transport = payload[:udpLength]
 		p.source = netip.AddrPortFrom(p.source.Addr(), udpHdr.SourcePort())
 		p.destination = netip.AddrPortFrom(p.destination.Addr(), udpHdr.DestinationPort())
 		p.hasFlow = true
@@ -169,6 +179,28 @@ func (p *forwardPacket) parseTransport(payload []byte) {
 			p.hasFlow = true
 		}
 	}
+}
+
+// parseTransportFragment reads the transport header from the first fragment without requiring the
+// whole transport datagram to be present. Its length field spans all fragments, so a UDP datagram
+// whose declared length is larger than this first fragment is valid here; only its header length
+// has to be sane. Non-first fragments never call this.
+func (p *forwardPacket) parseTransportFragment(payload []byte) {
+	if p.protocol != uint8(header.UDPProtocolNumber) {
+		p.parseTransport(payload)
+		return
+	}
+	p.transport = payload
+	if len(payload) < header.UDPMinimumSize {
+		return
+	}
+	udpHdr := header.UDP(payload)
+	if int(udpHdr.Length()) < header.UDPMinimumSize {
+		return
+	}
+	p.source = netip.AddrPortFrom(p.source.Addr(), udpHdr.SourcePort())
+	p.destination = netip.AddrPortFrom(p.destination.Addr(), udpHdr.DestinationPort())
+	p.hasFlow = true
 }
 
 func (p *forwardPacket) isICMPError() bool {

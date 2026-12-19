@@ -184,7 +184,7 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, size int, now int64
 	}
 	if info.offset == 0 {
 		parsed.protocol = info.protocol
-		parsed.parseTransport(info.payload)
+		parsed.parseTransportFragment(info.payload)
 		var (
 			flow *forwardFlow
 			rule *rewriteRule
