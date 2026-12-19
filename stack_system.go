@@ -95,10 +95,13 @@ type System struct {
 	// recreateListener replaces the accept loop's listener-bind step. It is nil in production
 	// (the bind is used directly) and only set by tests that need to drive a bind failure.
 	recreateListener func() (net.Listener, error)
-	udpNat           *UDPNat
-	udpNATOptions    UDPNatOptions
-	dispatcher       *ForwardDispatcher
-	dispatchStage    *ForwardStage
+	// listenListener replaces the initial bind step for tests that need to make one family's
+	// startup bind fail. Production leaves it nil.
+	listenListener func(network string, address string) (net.Listener, error)
+	udpNat         *UDPNat
+	udpNATOptions  UDPNatOptions
+	dispatcher     *ForwardDispatcher
+	dispatchStage  *ForwardStage
 	// processAccess serialises the packet loop with resumeJudged: a judgement completes on its own
 	// goroutine and has to re-enter the stack's packet path, which is not concurrency-safe. The
 	// loop holds it across process+Flush, so a resumed packet is ordered after the frame that was
@@ -255,56 +258,83 @@ func (s *System) start() error {
 			return nil
 		})
 	}
-	var tcpListener net.Listener
-	var err error
 	// The bind configuration is family-independent, so it is recorded once for BOTH families rather
 	// than inside the IPv4 branch. An IPv6-only stack otherwise has nothing to re-bind with and
 	// cannot recover its accept loop; see the field comment.
 	s.listenConfig = &listener
+	var (
+		tcpListener4 net.Listener
+		tcpListener6 net.Listener
+		err          error
+	)
+	// Bind both families before publishing either listener or starting any accept loop. A failed
+	// Start must not leave the first family's listener and goroutine behind: previously the IPv6
+	// bind error returned with the IPv4 listener still accepting and its port still published.
+	// Keeping the bound listeners local until every fallible start step has succeeded makes the
+	// failure path a plain close of what was acquired, and leaves the stack retryable.
+	closeBound := func() {
+		_ = common.Close(tcpListener4, tcpListener6)
+	}
+	listenTCP := func(network string, address string) (net.Listener, error) {
+		if s.listenListener != nil {
+			return s.listenListener(network, address)
+		}
+		return listenNetworkNamespace(s.ctx, s.netNs, listener, network, address)
+	}
 	if s.inet4NextAddress.IsValid() {
 		network := "tcp4"
 		address := net.JoinHostPort(s.inet4Address.String(), "0")
 		for range 3 {
-			tcpListener, err = listenNetworkNamespace(s.ctx, s.netNs, listener, network, address)
+			tcpListener4, err = listenTCP(network, address)
 			if !retryableListenError(err) {
 				break
 			}
 			time.Sleep(time.Second)
 		}
 		if err != nil {
+			closeBound()
 			return err
 		}
-		s.tcpListener = tcpListener
-		s.tcpPort = M.SocksaddrFromNet(tcpListener.Addr()).Port
-		s.tcpNat4 = newSystemTCPNat(s.ctx)
-		go s.acceptLoop(tcpListener, s.tcpNat4, network, address)
 	}
 	if s.inet6NextAddress.IsValid() {
 		network := "tcp6"
 		address := net.JoinHostPort(s.inet6Address.String(), "0")
 		for range 3 {
-			tcpListener, err = listenNetworkNamespace(s.ctx, s.netNs, listener, network, address)
+			tcpListener6, err = listenTCP(network, address)
 			if !retryableListenError(err) {
 				break
 			}
 			time.Sleep(time.Second)
 		}
 		if err != nil {
+			closeBound()
 			return err
 		}
-		s.tcpListener6 = tcpListener
-		s.tcpPort6 = M.SocksaddrFromNet(tcpListener.Addr()).Port
-		s.tcpNat6 = newSystemTCPNat(s.ctx)
-		go s.acceptLoop(tcpListener, s.tcpNat6, network, address)
 	}
 	udpNATOptions := s.udpNATOptions
 	udpNATOptions.Handler = s.handler
 	udpNATOptions.Prepare = s.preparePacketConnection
-	s.udpNat = NewUDPNat(udpNATOptions)
-	err = s.udpNat.Start()
+	udpNat := NewUDPNat(udpNATOptions)
+	err = udpNat.Start()
 	if err != nil {
+		closeBound()
+		_ = udpNat.Close()
 		return err
 	}
+	// Everything that can fail is done. Publish the listeners and their accept loops as one step.
+	if tcpListener4 != nil {
+		s.tcpListener = tcpListener4
+		s.tcpPort = M.SocksaddrFromNet(tcpListener4.Addr()).Port
+		s.tcpNat4 = newSystemTCPNat(s.ctx)
+		go s.acceptLoop(tcpListener4, s.tcpNat4, "tcp4", net.JoinHostPort(s.inet4Address.String(), "0"))
+	}
+	if tcpListener6 != nil {
+		s.tcpListener6 = tcpListener6
+		s.tcpPort6 = M.SocksaddrFromNet(tcpListener6.Addr()).Port
+		s.tcpNat6 = newSystemTCPNat(s.ctx)
+		go s.acceptLoop(tcpListener6, s.tcpNat6, "tcp6", net.JoinHostPort(s.inet6Address.String(), "0"))
+	}
+	s.udpNat = udpNat
 	if linuxTUN, isLinuxTUN := s.tun.(LinuxTUN); isLinuxTUN {
 		s.frontHeadroom = linuxTUN.FrontHeadroom()
 		s.txChecksumOffload = linuxTUN.TXChecksumOffload()
@@ -587,14 +617,18 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, network strin
 		}
 		conn, err := listener.Accept()
 		if err != nil {
-			if s.closing.Load() || errors.Is(err, net.ErrClosed) ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-				errors.Is(err, s.ctx.Err()) {
-				// The stack closed the listener: this is the loop's exit condition, not a fault.
+			if s.closing.Load() || s.ctx.Err() != nil {
+				// Orderly shutdown is decided by the stack's own state, not by the error value.
+				// A foreign close of the listener reports the same net.ErrClosed (a real
+				// net.Listener always wraps net.ErrClosed), so matching that error here would
+				// permanently kill the accept loop on an external close.
 				return
 			}
 			recovered, recoveryErr := s.recoverListener(listener, network, address)
 			if recoveryErr != nil {
+				if s.closing.Load() || s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Error("system stack: tcp", network, " listener failed and could not be ",
 					"restored on ", address, ": ", recoveryErr)
 				return
@@ -647,6 +681,17 @@ func (s *System) recoverListener(broken net.Listener, network string, address st
 		listener, err := create()
 		if err == nil {
 			s.listenerAccess.Lock()
+			// Close and recovery publish under the same lock. If Close won while create was
+			// blocked, this listener never becomes observable and is closed on the spot; if this
+			// publish won, Close's own critical section observes and closes it.
+			if s.closing.Load() || s.ctx.Err() != nil {
+				s.listenerAccess.Unlock()
+				_ = listener.Close()
+				if s.closing.Load() {
+					return nil, net.ErrClosed
+				}
+				return nil, s.ctx.Err()
+			}
 			if network == "tcp6" {
 				s.tcpListener6 = listener
 				s.tcpPort6 = M.SocksaddrFromNet(listener.Addr()).Port

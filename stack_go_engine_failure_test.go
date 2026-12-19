@@ -508,6 +508,65 @@ func TestGoStackWithoutFailureHandlerExitsSilently(t *testing.T) {
 	fixture.requireNoReport(t, "no handler installed")
 }
 
+// readControlFailureIO lets a test fail the poll registration that brackets a recoverable read
+// error: pausing the device read before the backoff, or resuming it when the retry is due.
+type readControlFailureIO struct {
+	goPlatformIO
+	failPause  bool
+	failResume bool
+}
+
+func (o *readControlFailureIO) setDeviceReadEnabled(enabled bool) error {
+	if enabled && o.failResume {
+		return errInjectedTunRead
+	}
+	if !enabled && o.failPause {
+		return errInjectedTunRead
+	}
+	return o.goPlatformIO.setDeviceReadEnabled(enabled)
+}
+
+func expectReadControlFailure(t *testing.T, failPause bool) {
+	t.Helper()
+	fixture := newGoFailureFixture(t, goFailureFixtureOptions{readErrs: []error{syscall.EINTR}})
+	factory := fixture.stack.queueFactory
+	fixture.stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
+		queues, err := factory(current)
+		if err != nil {
+			return nil, err
+		}
+		queues[0] = &readControlFailureIO{goPlatformIO: queues[0], failPause: failPause, failResume: !failPause}
+		return queues, nil
+	}
+	fixture.start(t)
+	fixture.writePacket(t)
+
+	report := fixture.expectReport(t)
+	if failPause {
+		fixture.requireReason(t, report, "go: pause device read")
+	} else {
+		fixture.requireReason(t, report, "go: resume device read")
+	}
+	fixture.requireReason(t, report, errInjectedTunRead.Error())
+	waitGoEngineExit(t, fixture.stack.engines[0])
+	fixture.requireNoReport(t, "after a failed read-control registration")
+	if err := fixture.stack.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fixture.requireNoReport(t, "after Close")
+}
+
+// A recoverable read error takes the engine through a pause of device read interest and, when the
+// backoff expires, a resume. Both registrations can fail against a real poller; either failure
+// ends the engine, so both must reach the TunFailureHandler sink exactly like a fatal read.
+func TestGoStackReportsFailedReadPause(t *testing.T) {
+	expectReadControlFailure(t, true)
+}
+
+func TestGoStackReportsFailedReadResume(t *testing.T) {
+	expectReadControlFailure(t, false)
+}
+
 // TestTunFailureHandlerContext pins the construction-time capture: the handler is read from the
 // context NewGo is given, and a nil context is not a handler.
 func TestTunFailureHandlerContext(t *testing.T) {

@@ -371,7 +371,12 @@ func (e *goEngine) run() {
 			e.readRetryDue = false
 			if e.readPaused {
 				if resumeErr := e.platformIO.setDeviceReadEnabled(true); resumeErr != nil {
-					e.stack.logger.Error(E.Cause(resumeErr, "go: resume device read"))
+					resumeErr = E.Cause(resumeErr, "go: resume device read")
+					e.stack.logger.Error(resumeErr)
+					// The engine is about to exit for a device failure, so the failure sink must
+					// observe it like any fatal read or wait. Returning silently here left the
+					// stack published while nothing could read the device again.
+					e.stack.reportTunFailure(resumeErr)
 					return
 				}
 				e.readPaused = false
@@ -397,7 +402,11 @@ func (e *goEngine) run() {
 					// stays readable and every poll returns immediately, which turns the backoff into a
 					// busy loop - the shape the removed sleep used to hide.
 					if pauseErr := e.platformIO.setDeviceReadEnabled(false); pauseErr != nil {
-						e.stack.logger.Error(E.Cause(pauseErr, "go: pause device read"))
+						pauseErr = E.Cause(pauseErr, "go: pause device read")
+						e.stack.logger.Error(pauseErr)
+						// Same unexpected exit as a fatal read: the engine returns and the device
+						// remains published, so report before leaving instead of silently dying.
+						e.stack.reportTunFailure(pauseErr)
 						return
 					}
 					e.readPaused = true

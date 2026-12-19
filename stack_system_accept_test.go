@@ -190,6 +190,165 @@ func TestSystemAcceptLoopIsQuietOnOrderlyClose(t *testing.T) {
 	require.Zero(t, recorder.errors.Load())
 }
 
+// A recovery that finishes binding after Close has started must not publish its listener: Close
+// already returned having closed the old one, so nobody would ever close the new one and the
+// stack would leak a listener that keeps the port alive.
+func TestSystemAcceptLoopCloseDuringRecoveryDoesNotPublishListener(t *testing.T) {
+	shrinkRecoveryDelays(t)
+
+	first, second := newFakeListener(), newFakeListener()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	system := &System{ctx: context.Background(), logger: logger.NOP(), tcpListener: first}
+	system.recreateListener = func() (net.Listener, error) {
+		close(entered)
+		<-resume
+		return second, nil
+	}
+	tcpNat, cancelNat := newTestNat()
+	t.Cleanup(cancelNat)
+
+	done := runAcceptLoop(system, first, tcpNat)
+	first.failNext(errors.New("accept tcp4: use of closed network connection"))
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery never entered the bind step")
+	}
+	require.NoError(t, system.Close())
+	close(resume)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the accept loop did not exit after Close")
+	}
+	require.Zero(t, system.RecoveredListeners(),
+		"a listener that lost publication to Close must not count as recovered")
+	require.GreaterOrEqual(t, second.closeCalls.Load(), int64(1),
+		"the listener created after Close must be closed on the spot")
+	system.listenerAccess.Lock()
+	published := system.tcpListener
+	system.listenerAccess.Unlock()
+	require.NotSame(t, second, published)
+}
+
+// A real net.Listener.Close reports net.ErrClosed. That error must be classified as an unexpected
+// close while the stack is open (and recovered), not mistaken for stack shutdown.
+func TestSystemAcceptLoopRecoversFromRealNetErrClosed(t *testing.T) {
+	shrinkRecoveryDelays(t)
+
+	ctx, cancelContext := context.WithCancel(context.Background())
+	t.Cleanup(cancelContext)
+	handler := &recordingHandler{accepted: make(chan acceptedFlow, 1)}
+	system := &System{ctx: ctx, logger: logger.NOP(), handler: handler}
+	listenConfig := net.ListenConfig{}
+	system.listenConfig = &listenConfig
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := first.Addr().String()
+
+	tcpNat, cancelNat := newTestNat()
+	t.Cleanup(cancelNat)
+
+	// Pick a currently free loopback port for the simulated NAT selector, so the real accepted
+	// connection below can report it as its source port and resolve a session (LookupBack is keyed
+	// on that port).
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	selector := uint16(probe.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, probe.Close())
+	tcpNat.portIndex = selector
+	allocated := tcpNat.Lookup(
+		netip.MustParseAddrPort("10.0.0.2:40000"),
+		netip.MustParseAddrPort("93.184.216.34:443"),
+		header.TCPFlagSyn,
+	)
+	require.Equal(t, selector, allocated)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		system.acceptLoop(first, tcpNat, "tcp4", "127.0.0.1:0")
+	}()
+	require.NoError(t, first.Close())
+	waitFor(t, func() bool { return system.RecoveredListeners() == 1 },
+		"a real listener closed from outside did not trigger recovery")
+
+	system.listenerAccess.Lock()
+	recovered := system.tcpListener
+	system.listenerAccess.Unlock()
+	require.NotNil(t, recovered)
+	require.NotSame(t, first, recovered)
+	recoveredAddr := recovered.Addr().String()
+	require.NotEqual(t, address, recoveredAddr)
+
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(selector)}}
+	conn, err := dialer.Dial("tcp4", recoveredAddr)
+	if err != nil {
+		t.Fatalf("dial the recovered listener: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	select {
+	case flow := <-handler.accepted:
+		require.Equal(t, netip.MustParseAddr("10.0.0.2"), flow.source.Addr)
+		require.Equal(t, uint16(40000), flow.source.Port)
+		require.Equal(t, netip.MustParseAddr("93.184.216.34"), flow.destination.Addr)
+		require.Equal(t, uint16(443), flow.destination.Port)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the recovered real listener did not accept and dispatch the next TCP session")
+	}
+
+	require.NoError(t, system.Close())
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the accept loop did not exit on Close")
+	}
+}
+
+// A failed start must undo what it already bound. The old start returned on the IPv6 bind error
+// with the IPv4 listener and its accept loop still alive, so every failed Start leaked a socket.
+func TestSystemStartFailureReleasesEarlierListener(t *testing.T) {
+	ctx, cancelContext := context.WithCancel(context.Background())
+	t.Cleanup(cancelContext)
+	stack, err := NewSystem(StackOptions{
+		Context: ctx,
+		TunOptions: Options{
+			Name:         "tun0",
+			MTU:          1500,
+			Inet4Address: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/30")},
+			Inet6Address: []netip.Prefix{netip.MustParsePrefix("2001:db8::/126")},
+		},
+		UDPTimeout: time.Minute,
+		Logger:     logger.NOP(),
+	})
+	require.NoError(t, err)
+	system := stack.(*System)
+	first := newFakeListener()
+	var v4Calls, v6Calls atomic.Int64
+	system.listenListener = func(network string, address string) (net.Listener, error) {
+		if network == "tcp4" {
+			v4Calls.Add(1)
+			return first, nil
+		}
+		v6Calls.Add(1)
+		return nil, errors.New("injected IPv6 bind failure")
+	}
+
+	err = system.start()
+	require.Error(t, err)
+	require.Equal(t, int64(1), v4Calls.Load())
+	require.Equal(t, int64(1), v6Calls.Load())
+	require.Equal(t, int64(1), first.closeCalls.Load(),
+		"the IPv4 listener bound before the IPv6 failure must be closed by the failed start")
+	require.Zero(t, system.RecoveredListeners())
+	system.listenerAccess.Lock()
+	require.Nil(t, system.tcpListener)
+	require.Zero(t, system.tcpPort)
+	system.listenerAccess.Unlock()
+	require.Nil(t, system.udpNat)
+	require.Nil(t, system.dispatcher)
+}
+
 // newTestNat builds a TCP NAT whose timeout goroutine ends with the test.
 func newTestNat() (*TCPNat, func()) {
 	ctx, cancel := context.WithCancel(context.Background())

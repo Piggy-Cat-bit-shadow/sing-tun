@@ -101,25 +101,23 @@ func TestSystemIPv6OnlyStackRecordsListenConfigAndRecovers(t *testing.T) {
 
 	// The unexpected failure: the listener is closed from outside this stack, which is what the
 	// shared fd space of an embedding application produces on a fast restart. recoverListener is the
-	// production path and uses the recorded configuration - system.recreateListener stays nil.
+	// production path and uses the recorded configuration - system.recreateListener stays nil. The
+	// accept loop is the only recoverer, so wait for it instead of calling recoverListener beside
+	// it (two concurrent recoveries would leave one listener unowned).
 	require.NoError(t, initialListener.Close())
 
-	recovered, err := system.recoverListener(initialListener, "tcp6", net.JoinHostPort(system.inet6Address.String(), "0"))
-	require.NoError(t, err,
-		"an IPv6-only stack must be able to re-bind its TCP listener; the pre-fix code failed here "+
-			"with 'no listen configuration recorded for tcp6' and the accept loop then exited for good")
-	require.NotNil(t, recovered)
-	t.Cleanup(func() { _ = recovered.Close() })
+	waitFor(t, func() bool { return system.RecoveredListeners() == 1 }, "the IPv6 listener was not recovered")
 	require.Equal(t, uint64(1), system.RecoveredListeners())
 
 	// The new port is published into the IPv6 field, which is what the next IPv6 SYN is rewritten
 	// onto, and the IPv4 field is untouched.
 	system.listenerAccess.Lock()
 	publishedPort6 := system.tcpPort6
-	publishedListener6 := system.tcpListener6
+	recovered := system.tcpListener6
 	untouchedPort4 := system.tcpPort
 	system.listenerAccess.Unlock()
-	require.Equal(t, recovered, publishedListener6, "the recovered listener must be the one published")
+	require.NotNil(t, recovered)
+	require.NotSame(t, initialListener, recovered, "the recovered listener must be a new one published")
 	require.NotZero(t, publishedPort6)
 	require.Zero(t, untouchedPort4,
 		"recovering the IPv6 listener must not publish a port into the IPv4 field: the two families "+
@@ -181,16 +179,14 @@ func TestSystemDualStackRecordsListenConfigForBothFamilies(t *testing.T) {
 	require.NotZero(t, initialPort4)
 
 	require.NoError(t, initialListener6.Close())
-	recovered, err := system.recoverListener(initialListener6, "tcp6", net.JoinHostPort(system.inet6Address.String(), "0"))
-	require.NoError(t, err)
-	require.NotNil(t, recovered)
-	t.Cleanup(func() { _ = recovered.Close() })
+	waitFor(t, func() bool { return system.RecoveredListeners() == 1 }, "the dual-stack IPv6 listener was not recovered")
 
 	system.listenerAccess.Lock()
 	publishedPort4 := system.tcpPort
-	publishedListener6 := system.tcpListener6
+	recovered := system.tcpListener6
 	system.listenerAccess.Unlock()
-	require.Equal(t, recovered, publishedListener6)
+	require.NotNil(t, recovered)
+	require.NotSame(t, initialListener6, recovered)
 	require.Equal(t, initialPort4, publishedPort4,
 		"recovering the IPv6 listener must leave the IPv4 port exactly as it was")
 }
