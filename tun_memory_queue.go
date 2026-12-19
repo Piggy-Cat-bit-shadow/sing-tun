@@ -98,8 +98,13 @@ func (t *MemoryTun) segmentForMTU(packet []byte, mtu int, local bool) ([][]byte,
 		return fragmentIPv4Packet(ip, uint32(mtu))
 	case splitIPv6:
 		return fragmentIPv6Packet(header.IPv6(packet), uint32(mtu), t.fragmentID.Add(1))
-	default:
+	case splitNone:
 		return nil, true
+	default:
+		// splitTooBig: the packet must not be fragmented (IPv4 DF, or an IPv6 packet that is not
+		// locally generated). Returning "nothing to do, send it whole" silently bypassed the path
+		// MTU and put the original oversized frame on the wire.
+		return nil, false
 	}
 }
 
@@ -136,6 +141,18 @@ func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
 		if buffer.IsEmpty() {
 			buffer.Release()
 			continue
+		}
+		// This is a public entry point: the caller is allowed to hand us a bare IP buffer with no
+		// room for the device header (that is what every caller did before the header capability
+		// existed). Normalise such a buffer here, once, into a frame with a zeroed device header
+		// written behind the visible window. Buffers that already came through newOutboundPacket +
+		// encodeDeviceHeader carry the reservation and are left untouched.
+		if width := q.tun.capabilities.DeviceHeader; width > 0 && buffer.Start() < width {
+			framed := q.tun.newOutboundPacket(buffer.Len())
+			common.Must1(framed.Write(buffer.Bytes()))
+			q.tun.encodeDeviceHeader(framed, ForwardFrameMeta{})
+			buffer.Release()
+			buffer = framed
 		}
 		if buffer.Len() > mtu {
 			fragments, ok := q.tun.segmentForMTU(buffer.Bytes(), mtu, false)
@@ -179,8 +196,10 @@ func (q *OutboundQueue) loopHandle() {
 	for {
 		count := q.drain(packets)
 		if count > 0 {
-			q.exposeDeviceHeader(packets[:count])
-			q.handler(packets[:count])
+			visible := q.exposeDeviceHeader(packets[:count])
+			if len(visible) > 0 {
+				q.handler(visible)
+			}
 			clear(packets[:count])
 			continue
 		}
@@ -200,21 +219,26 @@ func (q *OutboundQueue) loopHandle() {
 // with it twice. The bytes are written at enqueue (MemoryTun.encodeDeviceHeader) and only exposed
 // here, so the device sees [header][IP packet] without the stack copying the packet. Nothing is
 // cleared here: the header already carries the frame's segmentation facts.
-func (q *OutboundQueue) exposeDeviceHeader(buffers []*buf.Buffer) {
+func (q *OutboundQueue) exposeDeviceHeader(buffers []*buf.Buffer) []*buf.Buffer {
 	header := q.tun.capabilities.DeviceHeader
 	if header == 0 {
-		return
+		return buffers
 	}
+	kept := 0
 	for _, buffer := range buffers {
 		if buffer.Start() < header {
-			// A frame built somewhere else has no reservation. Sending it without the header would hand
-			// the device a frame whose first bytes are an IP header the device reads as its own; the
-			// frame is dropped instead by leaving its window alone and letting the caller see it, which
-			// is why this is a contract rather than a silent skip.
+			// WriteBuffers normalises bare input, so a frame reaching here without a reservation is
+			// an internal contract violation. Handing it to the device headerless would make the
+			// device parse the IP header as its own; drop (and release) it instead.
+			buffer.Release()
 			continue
 		}
 		buffer.ExtendHeader(header)
+		buffers[kept] = buffer
+		kept++
 	}
+	clear(buffers[kept:])
+	return buffers[:kept]
 }
 
 func (q *OutboundQueue) drain(buffers []*buf.Buffer) int {

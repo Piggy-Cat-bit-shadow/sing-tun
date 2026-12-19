@@ -239,7 +239,59 @@ func (t *MemoryTun) MTU() int {
 }
 
 func (t *MemoryTun) PathMTU(destination netip.Addr) uint32 {
-	return uint32(t.outboundQueue(nil, destination).mtu())
+	return uint32(t.outboundQueueForDestination(destination).mtu())
+}
+
+// outboundQueueForDestination resolves the queue a destination's traffic would use. A
+// destination-routing callback answers directly. When only the packet-based Route callback is
+// installed (the WireGuard peer router is the production case), PathMTU has no packet to offer it,
+// so it builds a minimal header-shaped probe with that destination and lets the callback choose
+// the peer. This is what keeps the path query and the actual write selecting the same per-peer
+// queue instead of silently falling back to the default queue's MTU.
+func (t *MemoryTun) outboundQueueForDestination(destination netip.Addr) *OutboundQueue {
+	if !destination.IsValid() {
+		return t.outbound
+	}
+	if t.routeDestination != nil {
+		if queue := t.routeDestination(destination); queue != nil {
+			return queue
+		}
+	}
+	if t.route != nil {
+		if probe := memoryTunDestinationProbe(destination); probe != nil {
+			if queue := t.route(probe); queue != nil {
+				return queue
+			}
+		}
+		return t.outbound
+	}
+	return t.outbound
+}
+
+func memoryTunDestinationProbe(destination netip.Addr) []byte {
+	probeAddress := destination.Unmap()
+	if probeAddress.Is4() {
+		packet := make([]byte, header.IPv4MinimumSize)
+		packet[0] = 0x45
+		binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+		packet[8] = 64
+		packet[9] = uint8(header.UDPProtocolNumber)
+		address := probeAddress.As4()
+		copy(packet[12:16], address[:])
+		copy(packet[16:20], address[:])
+		return packet
+	}
+	if probeAddress.Is6() {
+		packet := make([]byte, header.IPv6MinimumSize)
+		packet[0] = 0x60
+		packet[6] = uint8(header.UDPProtocolNumber)
+		packet[7] = 64
+		address := probeAddress.As16()
+		copy(packet[8:24], address[:])
+		copy(packet[24:40], address[:])
+		return packet
+	}
+	return nil
 }
 
 func (t *MemoryTun) outboundQueue(packet []byte, destination netip.Addr) *OutboundQueue {
