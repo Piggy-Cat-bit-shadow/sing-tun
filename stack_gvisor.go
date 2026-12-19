@@ -5,6 +5,7 @@ package tun
 import (
 	"context"
 	"net/netip"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -45,6 +46,13 @@ type GVisor struct {
 	dispatcher           *ForwardDispatcher
 	icmpForwarder        *ICMPForwarder
 	udpForwarder         *UDPForwarder
+	lifecycleAccess      sync.Mutex
+	started              bool
+	closed               bool
+	// Production leaves these nil and uses the real constructors. Tests set them to inject a
+	// failure in the second half of Start, after the endpoint and dispatcher exist.
+	newStack          func(endpoint stack.LinkEndpoint, options stack.NICOptions) (*stack.Stack, error)
+	startUDPForwarder func(forwarder *UDPForwarder) error
 }
 
 type GVisorTun interface {
@@ -95,45 +103,82 @@ func NewGVisor(
 }
 
 func (t *GVisor) Start() error {
+	t.lifecycleAccess.Lock()
+	defer t.lifecycleAccess.Unlock()
+	if t.closed {
+		return os.ErrClosed
+	}
+	if t.started {
+		// Already published. A second Start used to build another endpoint, stack and forwarders
+		// and overwrite the fields that are the only owner of the first set.
+		return nil
+	}
 	linkEndpoint, nicOptions, err := t.tun.NewEndpoint()
 	if err != nil {
 		return err
 	}
+	var dispatcher *ForwardDispatcher
 	if t.handler != nil {
-		t.dispatcher = NewForwardDispatcher(t.handler, &gvisorWriteback{tun: t.tun}, t.logger, t.udpNATOptions, t.icmpTimeout)
+		dispatcher = NewForwardDispatcher(t.handler, &gvisorWriteback{tun: t.tun}, t.logger, t.udpNATOptions, t.icmpTimeout)
 	}
 	linkEndpoint = &LinkEndpointFilter{
 		LinkEndpoint:         linkEndpoint,
 		BroadcastAddress:     t.broadcastAddr,
 		Writer:               t.tun,
-		Dispatcher:           t.dispatcher,
+		Dispatcher:           dispatcher,
 		Inet4Address:         t.inet4Address,
 		Inet6Address:         t.inet6Address,
 		Inet4LoopbackAddress: t.inet4LoopbackAddress,
 		Inet6LoopbackAddress: t.inet6LoopbackAddress,
 	}
-	ipStack, err := newGVisorStack(linkEndpoint, nicOptions, false, true)
+	newStack := t.newStack
+	if newStack == nil {
+		newStack = func(endpoint stack.LinkEndpoint, options stack.NICOptions) (*stack.Stack, error) {
+			return newGVisorStack(endpoint, options, false, true)
+		}
+	}
+	ipStack, err := newStack(linkEndpoint, nicOptions)
 	if err != nil {
+		// newGVisorStack already closed the partially built stack. The dispatcher and the
+		// endpoint created above have no owner yet either.
+		dispatcher.Close()
+		linkEndpoint.Attach(nil)
 		return err
 	}
-	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, NewTCPForwarderWithLoopback(t.ctx, ipStack, t.handler, t.dispatcher, t.inet4LoopbackAddress, t.inet6LoopbackAddress, t.tun).HandlePacket)
-	udpForwarder := NewUDPForwarder(t.ctx, ipStack, t.handler, t.dispatcher, t.udpNATOptions)
-	err = udpForwarder.Start()
+	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, NewTCPForwarderWithLoopback(t.ctx, ipStack, t.handler, dispatcher, t.inet4LoopbackAddress, t.inet6LoopbackAddress, t.tun).HandlePacket)
+	udpForwarder := NewUDPForwarder(t.ctx, ipStack, t.handler, dispatcher, t.udpNATOptions)
+	startUDPForwarder := t.startUDPForwarder
+	if startUDPForwarder == nil {
+		startUDPForwarder = func(forwarder *UDPForwarder) error { return forwarder.Start() }
+	}
+	err = startUDPForwarder(udpForwarder)
 	if err != nil {
+		_ = udpForwarder.Close()
+		dispatcher.Close()
+		linkEndpoint.Attach(nil)
+		ipStack.Close()
+		for _, endpoint := range ipStack.CleanupEndpoints() {
+			endpoint.Abort()
+		}
 		return err
 	}
 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
-	t.udpForwarder = udpForwarder
-	icmpForwarder := NewICMPForwarder(ipStack, t.handler, t.dispatcher, t.logger)
+	icmpForwarder := NewICMPForwarder(ipStack, t.handler, dispatcher, t.logger)
 	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
 	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber6, icmpForwarder.HandlePacket)
+	// Everything fallible is done. Publish the complete generation as one step.
+	t.dispatcher = dispatcher
+	t.udpForwarder = udpForwarder
 	t.icmpForwarder = icmpForwarder
 	t.stack = ipStack
 	t.endpoint = linkEndpoint
+	t.started = true
 	return nil
 }
 
 func (t *GVisor) ResetNetwork() {
+	t.lifecycleAccess.Lock()
+	defer t.lifecycleAccess.Unlock()
 	if t.udpForwarder != nil {
 		t.udpForwarder.udpNat.Purge()
 	}
@@ -144,20 +189,35 @@ func (t *GVisor) ResetNetwork() {
 }
 
 func (t *GVisor) Close() error {
-	t.dispatcher.Close()
-	if t.icmpForwarder != nil {
-		t.icmpForwarder.Close()
+	t.lifecycleAccess.Lock()
+	defer t.lifecycleAccess.Unlock()
+	t.closed = true
+	t.started = false
+	dispatcher := t.dispatcher
+	icmpForwarder := t.icmpForwarder
+	udpForwarder := t.udpForwarder
+	ipStack := t.stack
+	endpoint := t.endpoint
+	t.dispatcher = nil
+	t.icmpForwarder = nil
+	t.udpForwarder = nil
+	t.stack = nil
+	t.endpoint = nil
+	dispatcher.Close()
+	if icmpForwarder != nil {
+		icmpForwarder.Close()
 	}
-	if t.udpForwarder != nil {
-		t.udpForwarder.Close()
+	if udpForwarder != nil {
+		udpForwarder.Close()
 	}
-	if t.stack == nil {
-		return nil
+	if endpoint != nil {
+		endpoint.Attach(nil)
 	}
-	t.endpoint.Attach(nil)
-	t.stack.Close()
-	for _, endpoint := range t.stack.CleanupEndpoints() {
-		endpoint.Abort()
+	if ipStack != nil {
+		ipStack.Close()
+		for _, endpoint := range ipStack.CleanupEndpoints() {
+			endpoint.Abort()
+		}
 	}
 	return nil
 }
@@ -234,9 +294,16 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 		stackOptions.RawFactory = new(raw.EndpointFactory)
 	}
 	ipStack := stack.New(stackOptions)
+	closeOnError := func(err error) (*stack.Stack, error) {
+		ipStack.Close()
+		for _, endpoint := range ipStack.CleanupEndpoints() {
+			endpoint.Abort()
+		}
+		return nil, err
+	}
 	err := ipStack.CreateNICWithOptions(DefaultNIC, ep, opts)
 	if err != nil {
-		return nil, gonet.TranslateNetstackError(err)
+		return closeOnError(gonet.TranslateNetstackError(err))
 	}
 	ipStack.SetRouteTable([]tcpip.Route{
 		{Destination: header.IPv4EmptySubnet, NIC: DefaultNIC},
@@ -244,11 +311,11 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 	})
 	err = ipStack.SetSpoofing(DefaultNIC, true)
 	if err != nil {
-		return nil, gonet.TranslateNetstackError(err)
+		return closeOnError(gonet.TranslateNetstackError(err))
 	}
 	err = ipStack.SetPromiscuousMode(DefaultNIC, true)
 	if err != nil {
-		return nil, gonet.TranslateNetstackError(err)
+		return closeOnError(gonet.TranslateNetstackError(err))
 	}
 	sOpt := tcpip.TCPSACKEnabled(true)
 	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt)
@@ -268,7 +335,7 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 		}
 		err = ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpRXBufOpt)
 		if err != nil {
-			return nil, gonet.TranslateNetstackError(err)
+			return closeOnError(gonet.TranslateNetstackError(err))
 		}
 		tcpTXBufOpt := tcpip.TCPSendBufferSizeRangeOption{
 			Min:     tcpTXBufMinSize,
@@ -277,7 +344,7 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 		}
 		err = ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpTXBufOpt)
 		if err != nil {
-			return nil, gonet.TranslateNetstackError(err)
+			return closeOnError(gonet.TranslateNetstackError(err))
 		}
 	} else {
 		tcpRXBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{
@@ -287,7 +354,7 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 		}
 		err = ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpRXBufOpt)
 		if err != nil {
-			return nil, gonet.TranslateNetstackError(err)
+			return closeOnError(gonet.TranslateNetstackError(err))
 		}
 		tcpTXBufOpt := tcpip.TCPSendBufferSizeRangeOption{
 			Min:     tcpTXBufMinSize,
@@ -296,7 +363,7 @@ func newGVisorStack(ep stack.LinkEndpoint, opts stack.NICOptions, allowRawEndpoi
 		}
 		err = ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpTXBufOpt)
 		if err != nil {
-			return nil, gonet.TranslateNetstackError(err)
+			return closeOnError(gonet.TranslateNetstackError(err))
 		}
 	}
 	return ipStack, nil

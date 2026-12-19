@@ -17,6 +17,9 @@ type TCPNat struct {
 	addrMap    map[tcpNatKey]uint16
 	portMap    map[uint16]*TCPSession
 	peakSize   int
+	stop       chan struct{}
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 type tcpNatKey struct {
@@ -40,18 +43,39 @@ func NewNat(ctx context.Context, timeout time.Duration) *TCPNat {
 		portIndex: 10000,
 		addrMap:   make(map[tcpNatKey]uint16),
 		portMap:   make(map[uint16]*TCPSession),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	go natMap.loopCheckTimeout(ctx)
 	return natMap
 }
 
+// Close stops the idle sweep. The stack owns one TCP NAT per family and closes both with its
+// listeners, so tearing a generation down does not leave the sweep ticker sleeping on a context
+// its owner may keep alive for the lifetime of the process. Close is idempotent and nil-safe.
+func (n *TCPNat) Close() error {
+	if n == nil || n.stop == nil {
+		return nil
+	}
+	n.closeOnce.Do(func() { close(n.stop) })
+	if n.done != nil {
+		<-n.done
+	}
+	return nil
+}
+
 func (n *TCPNat) loopCheckTimeout(ctx context.Context) {
+	if n.done != nil {
+		defer close(n.done)
+	}
 	ticker := time.NewTicker(min(n.timeout, flowSweepInterval))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			n.checkTimeout()
+		case <-n.stop:
+			return
 		case <-ctx.Done():
 			return
 		}

@@ -4,6 +4,8 @@ package tun
 
 import (
 	"errors"
+	"os"
+	"sync"
 	"syscall"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
@@ -23,6 +25,15 @@ type Mixed struct {
 	stack        *stack.Stack
 	endpoint     *channel.Endpoint
 	udpForwarder *UDPForwarder
+	// lifecycle serialises Start and Close of the gVisor half. System has its own lifecycle lock;
+	// the two are always taken in this order (Mixed then System), never the reverse.
+	lifecycle sync.Mutex
+	started   bool
+	closed    bool
+	// Production leaves these nil and uses the real constructors. Tests set them to inject a
+	// failure after System.start has already published its generation.
+	newGVisorStack    func(endpoint stack.LinkEndpoint) (*stack.Stack, error)
+	startUDPForwarder func(forwarder *UDPForwarder) error
 }
 
 func NewMixed(
@@ -39,19 +50,53 @@ func NewMixed(
 }
 
 func (m *Mixed) Start() error {
-	err := m.System.start()
-	if err != nil {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.closed || m.System.closing.Load() {
+		return os.ErrClosed
+	}
+	if m.started {
+		// A duplicate Start must leave the one published generation alone; replacing the fields
+		// would orphan the first gVisor stack and forwarder as well as the System generation.
+		return nil
+	}
+	if err := m.System.start(); err != nil {
 		return err
+	}
+	// The System generation is published now. From this point a later failure has to tear that
+	// generation down too; returning with m.stack still nil used to make Mixed.Close take its
+	// early return and leave the listeners, accept loops and UDP NAT orphaned.
+	rollbackSystem := func(startErr error) error {
+		m.closed = true
+		_ = m.System.Close()
+		return startErr
 	}
 	endpoint := channel.New(1024, uint32(m.mtu), "")
-	ipStack, err := NewGVisorStack(endpoint)
+	newGVisorStack := m.newGVisorStack
+	if newGVisorStack == nil {
+		newGVisorStack = func(endpoint stack.LinkEndpoint) (*stack.Stack, error) {
+			return NewGVisorStack(endpoint)
+		}
+	}
+	ipStack, err := newGVisorStack(endpoint)
 	if err != nil {
-		return err
+		endpoint.Attach(nil)
+		return rollbackSystem(err)
 	}
 	udpForwarder := NewUDPForwarder(m.ctx, ipStack, m.handler, m.dispatcher, m.udpNATOptions)
-	err = udpForwarder.Start()
+	startUDPForwarder := m.startUDPForwarder
+	if startUDPForwarder == nil {
+		startUDPForwarder = func(forwarder *UDPForwarder) error { return forwarder.Start() }
+	}
+	err = startUDPForwarder(udpForwarder)
 	if err != nil {
-		return err
+		_ = udpForwarder.Close()
+		endpoint.Attach(nil)
+		ipStack.Close()
+		for _, endpoint := range ipStack.CleanupEndpoints() {
+			endpoint.Abort()
+		}
+		return rollbackSystem(err)
 	}
 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 	m.udpForwarder = udpForwarder
@@ -60,12 +105,18 @@ func (m *Mixed) Start() error {
 	// System.start built a stage bound to System.processPacket; Mixed runs its own packet path,
 	// so the resume pump has to call Mixed.processPacket instead.
 	m.dispatchStage = m.dispatcher.NewStage(nil, func() { m.resumeJudged(m.processPacket) })
+	m.started = true
 	go m.tunLoop()
 	go m.packetLoop()
 	return nil
 }
 
 func (m *Mixed) ResetNetwork() {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.closed {
+		return
+	}
 	m.System.ResetNetwork()
 	if m.udpForwarder != nil {
 		m.udpForwarder.udpNat.Purge()
@@ -73,18 +124,32 @@ func (m *Mixed) ResetNetwork() {
 }
 
 func (m *Mixed) Close() error {
-	if m.stack == nil {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.closed {
 		return nil
 	}
-	if m.udpForwarder != nil {
-		m.udpForwarder.Close()
+	m.closed = true
+	m.started = false
+	var err error
+	udpForwarder := m.udpForwarder
+	endpoint := m.endpoint
+	ipStack := m.stack
+	if udpForwarder != nil {
+		err = E.Errors(err, udpForwarder.Close())
 	}
-	m.endpoint.Attach(nil)
-	m.stack.Close()
-	for _, endpoint := range m.stack.CleanupEndpoints() {
-		endpoint.Abort()
+	if endpoint != nil {
+		endpoint.Attach(nil)
 	}
-	return m.System.Close()
+	if ipStack != nil {
+		ipStack.Close()
+		for _, endpoint := range ipStack.CleanupEndpoints() {
+			endpoint.Abort()
+		}
+	}
+	// Always close the System half. A failed Start can leave its listeners, accept loops and UDP
+	// NAT published with m.stack still nil; the old early return skipped them entirely.
+	return E.Errors(err, m.System.Close())
 }
 
 func (m *Mixed) tunLoop() {

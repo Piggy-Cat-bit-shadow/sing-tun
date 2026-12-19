@@ -88,6 +88,13 @@ type System struct {
 	// closing is set before the listeners are closed, so the accept loop can tell an orderly
 	// shutdown apart from an unexpected failure and never re-creates a listener after Close.
 	closing atomic.Bool
+	// lifecycleAccess serialises Start and Close, so the admission check and the generation a
+	// successful Start published are one critical section. Without it a Start could pass the
+	// closing check, be preempted while Close tore down everything that existed, and then
+	// publish a fresh generation into an already closed stack. started is guarded by it.
+	lifecycleAccess sync.Mutex
+	started         bool
+	closed          bool
 	// recoveredListeners counts accept-loop recoveries. A non-zero value means something is
 	// still closing the listener from outside this stack; it exists as telemetry, not as state
 	// the loop consumes.
@@ -98,10 +105,13 @@ type System struct {
 	// listenListener replaces the initial bind step for tests that need to make one family's
 	// startup bind fail. Production leaves it nil.
 	listenListener func(network string, address string) (net.Listener, error)
-	udpNat         *UDPNat
-	udpNATOptions  UDPNatOptions
-	dispatcher     *ForwardDispatcher
-	dispatchStage  *ForwardStage
+	// startUDPNat replaces the UDP NAT's Start step for tests that need the last fallible start
+	// step to fail after both listeners were already bound. Production leaves it nil.
+	startUDPNat   func(udpNat *UDPNat) error
+	udpNat        *UDPNat
+	udpNATOptions UDPNatOptions
+	dispatcher    *ForwardDispatcher
+	dispatchStage *ForwardStage
 	// processAccess serialises the packet loop with resumeJudged: a judgement completes on its own
 	// goroutine and has to re-enter the stack's packet path, which is not concurrency-safe. The
 	// loop holds it across process+Flush, so a resumed packet is ordered after the frame that was
@@ -172,6 +182,8 @@ func NewSystem(options StackOptions) (Stack, error) {
 }
 
 func (s *System) ResetNetwork() {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
 	if s.udpNat != nil {
 		s.udpNat.Purge()
 	}
@@ -179,19 +191,44 @@ func (s *System) ResetNetwork() {
 }
 
 func (s *System) Close() error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	if s.closed {
+		// Close is idempotent: the first call owns the generation and the second observes that
+		// there is nothing left to release instead of reporting the already-closed listener as an
+		// error.
+		return nil
+	}
+	s.closed = true
 	// The flag goes up before any listener is closed, so an accept loop that wakes up between the
 	// close and its own exit sees "closing" and exits quietly instead of treating the close as a
 	// failure and re-creating the listener. Without it, shutdown races the recovery path and the
 	// stack can come back to life while the tunnel is going down.
 	s.closing.Store(true)
-	s.dispatcher.Close()
-	if s.udpNat != nil {
-		s.udpNat.Close()
-	}
+	s.started = false
+	// Take the generation out of the published fields before releasing anything. Close is
+	// idempotent and safe before Start: every snapshot below may be nil, and each teardown step
+	// is nil-safe. The snapshot is the only owner after the fields are cleared, so no teardown
+	// path can be reached twice or race a later reader of a stale field.
+	dispatcher := s.dispatcher
+	udpNat := s.udpNat
+	tcpNat4 := s.tcpNat4
+	tcpNat6 := s.tcpNat6
 	s.listenerAccess.Lock()
 	tcpListener := s.tcpListener
 	tcpListener6 := s.tcpListener6
+	s.listenConfig = nil
 	s.listenerAccess.Unlock()
+	dispatcher.Close()
+	if udpNat != nil {
+		_ = udpNat.Close()
+	}
+	if tcpNat4 != nil {
+		_ = tcpNat4.Close()
+	}
+	if tcpNat6 != nil {
+		_ = tcpNat6.Close()
+	}
 	return common.Close(
 		tcpListener,
 		tcpListener6,
@@ -220,10 +257,22 @@ func (s *System) tcpListenerPort(recoveryIPv6 bool) uint16 {
 }
 
 func (s *System) Start() error {
-	err := s.start()
-	if err != nil {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	if s.closing.Load() {
+		// Close won. Refuse before any resource is created, so a closed stack cannot come back
+		// to life with a second generation while its closing bit still says it is shutting down.
+		return os.ErrClosed
+	}
+	if s.started {
+		// A duplicate Start is a no-op, not a second generation that would overwrite the first
+		// generation's listener and UDP NAT and leave both alive with no owner.
+		return nil
+	}
+	if err := s.startLocked(); err != nil {
 		return err
 	}
+	s.started = true
 	go s.tunLoop()
 	return nil
 }
@@ -246,7 +295,29 @@ func systemListenConfig() net.ListenConfig {
 	}
 }
 
+// start publishes one System generation without starting the System tun loop. It is shared by
+// Start and by Mixed, which runs its own packet path and goroutines. It has the same admission
+// contract as Start: a duplicate call is a no-op and a closed stack refuses to start.
 func (s *System) start() error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	if s.closing.Load() {
+		return os.ErrClosed
+	}
+	if s.started {
+		return nil
+	}
+	if err := s.startLocked(); err != nil {
+		return err
+	}
+	s.started = true
+	return nil
+}
+
+func (s *System) startLocked() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	_ = fixWindowsFirewall()
 	listener := systemListenConfig()
 	if s.bindInterface {
@@ -258,10 +329,6 @@ func (s *System) start() error {
 			return nil
 		})
 	}
-	// The bind configuration is family-independent, so it is recorded once for BOTH families rather
-	// than inside the IPv4 branch. An IPv6-only stack otherwise has nothing to re-bind with and
-	// cannot recover its accept loop; see the field comment.
-	s.listenConfig = &listener
 	var (
 		tcpListener4 net.Listener
 		tcpListener6 net.Listener
@@ -273,7 +340,7 @@ func (s *System) start() error {
 	// Keeping the bound listeners local until every fallible start step has succeeded makes the
 	// failure path a plain close of what was acquired, and leaves the stack retryable.
 	closeBound := func() {
-		_ = common.Close(tcpListener4, tcpListener6)
+		_ = common.Close(tcpListener6, tcpListener4)
 	}
 	listenTCP := func(network string, address string) (net.Listener, error) {
 		if s.listenListener != nil {
@@ -284,12 +351,17 @@ func (s *System) start() error {
 	if s.inet4NextAddress.IsValid() {
 		network := "tcp4"
 		address := net.JoinHostPort(s.inet4Address.String(), "0")
-		for range 3 {
+		for attempt := 0; attempt < 3; attempt++ {
 			tcpListener4, err = listenTCP(network, address)
 			if !retryableListenError(err) {
 				break
 			}
-			time.Sleep(time.Second)
+			if attempt == 2 {
+				break
+			}
+			if err = waitSystemListenRetry(s.ctx); err != nil {
+				break
+			}
 		}
 		if err != nil {
 			closeBound()
@@ -299,12 +371,17 @@ func (s *System) start() error {
 	if s.inet6NextAddress.IsValid() {
 		network := "tcp6"
 		address := net.JoinHostPort(s.inet6Address.String(), "0")
-		for range 3 {
+		for attempt := 0; attempt < 3; attempt++ {
 			tcpListener6, err = listenTCP(network, address)
 			if !retryableListenError(err) {
 				break
 			}
-			time.Sleep(time.Second)
+			if attempt == 2 {
+				break
+			}
+			if err = waitSystemListenRetry(s.ctx); err != nil {
+				break
+			}
 		}
 		if err != nil {
 			closeBound()
@@ -315,24 +392,33 @@ func (s *System) start() error {
 	udpNATOptions.Handler = s.handler
 	udpNATOptions.Prepare = s.preparePacketConnection
 	udpNat := NewUDPNat(udpNATOptions)
-	err = udpNat.Start()
+	startUDPNat := s.startUDPNat
+	if startUDPNat == nil {
+		startUDPNat = func(udpNat *UDPNat) error { return udpNat.Start() }
+	}
+	err = startUDPNat(udpNat)
 	if err != nil {
-		closeBound()
 		_ = udpNat.Close()
+		closeBound()
 		return err
 	}
-	// Everything that can fail is done. Publish the listeners and their accept loops as one step.
+	// Everything that can fail is done. Publish all resources before launching any goroutine: an
+	// accept loop or packet loop must never observe a half-built generation.
+	//
+	// The bind configuration is family-independent, so it is recorded once for BOTH families
+	// rather than inside the IPv4 branch. An IPv6-only stack otherwise has nothing to re-bind with
+	// and cannot recover its accept loop; see the field comment. It is published only after every
+	// fallible step succeeded, so a failed Start does not leave a listener configuration behind.
+	s.listenConfig = &listener
 	if tcpListener4 != nil {
 		s.tcpListener = tcpListener4
 		s.tcpPort = M.SocksaddrFromNet(tcpListener4.Addr()).Port
 		s.tcpNat4 = newSystemTCPNat(s.ctx)
-		go s.acceptLoop(tcpListener4, s.tcpNat4, "tcp4", net.JoinHostPort(s.inet4Address.String(), "0"))
 	}
 	if tcpListener6 != nil {
 		s.tcpListener6 = tcpListener6
 		s.tcpPort6 = M.SocksaddrFromNet(tcpListener6.Addr()).Port
 		s.tcpNat6 = newSystemTCPNat(s.ctx)
-		go s.acceptLoop(tcpListener6, s.tcpNat6, "tcp6", net.JoinHostPort(s.inet6Address.String(), "0"))
 	}
 	s.udpNat = udpNat
 	if linuxTUN, isLinuxTUN := s.tun.(LinuxTUN); isLinuxTUN {
@@ -343,7 +429,26 @@ func (s *System) start() error {
 		s.dispatcher = NewForwardDispatcher(s.handler, newSystemWriteback(s.tun, s.frontHeadroom), s.logger, s.udpNATOptions, s.icmpTimeout)
 		s.dispatchStage = s.dispatcher.NewStage(nil, func() { s.resumeJudged(s.processPacket) })
 	}
+	if tcpListener4 != nil {
+		go s.acceptLoop(tcpListener4, s.tcpNat4, "tcp4", net.JoinHostPort(s.inet4Address.String(), "0"))
+	}
+	if tcpListener6 != nil {
+		go s.acceptLoop(tcpListener6, s.tcpNat6, "tcp6", net.JoinHostPort(s.inet6Address.String(), "0"))
+	}
 	return nil
+}
+
+// waitSystemListenRetry is the bounded bind-retry delay, cancellable with the stack context so a
+// Start that is being abandoned does not keep a goroutine (and its timer) asleep for a second.
+func waitSystemListenRetry(ctx context.Context) error {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // resumeJudged applies completed flow judgements on the packet loop's own goroutine. It holds
@@ -704,9 +809,16 @@ func (s *System) recoverListener(broken net.Listener, network string, address st
 			return listener, nil
 		}
 		s.logger.Debug("system stack: re-bind tcp ", address, " attempt ", attempt+1, ": ", err)
+		timer := time.NewTimer(acceptRecoveryDelay(attempt))
 		select {
-		case <-time.After(acceptRecoveryDelay(attempt)):
+		case <-timer.C:
 		case <-s.ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			return nil, s.ctx.Err()
 		}
 	}
