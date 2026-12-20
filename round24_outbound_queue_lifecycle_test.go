@@ -73,9 +73,13 @@ func TestRound24QueueCloseWhileHandlerBlockedKeepsHandlerOwnership(t *testing.T)
 		buf.ReleaseMulti(packets)
 		inHandler.Store(false)
 	}
+	beforeWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
 	device := NewMemoryTun(MemoryTunOptions{MTU: 1500, BatchSize: 4, MaxQueuedBytes: 1 << 20, Outbound: func([]*buf.Buffer) {}})
 	t.Cleanup(func() { _ = device.Close() })
-	baselineWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
+	waitForCondition(t, "the default queue worker to start", 2*time.Second, func() bool {
+		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") >= beforeWorkers+1
+	})
+	baselineWorkers := beforeWorkers + 1
 	queue := device.NewOutboundQueue(handler)
 	packet := buf.NewSize(100)
 	if err := queue.enqueue(packet, nil, goOutboundDatagram, nil, 0); err != nil {
@@ -182,9 +186,13 @@ func TestRound24QueueCloseDoesNotDispatchAnAlreadyDrainedBatch(t *testing.T) {
 		delivered.Add(1)
 		buf.ReleaseMulti(packets)
 	}
+	beforeWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
 	device := NewMemoryTun(MemoryTunOptions{MTU: 1500, BatchSize: 4, MaxQueuedBytes: 1 << 20, Outbound: func([]*buf.Buffer) {}})
 	t.Cleanup(func() { _ = device.Close() })
-	baselineWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
+	waitForCondition(t, "the default queue worker to start", 2*time.Second, func() bool {
+		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") >= beforeWorkers+1
+	})
+	baselineWorkers := beforeWorkers + 1
 	queue := device.NewOutboundQueue(handler)
 
 	var hookCalls atomic.Int32
@@ -234,16 +242,16 @@ func TestRound24QueueCloseDoesNotDispatchAnAlreadyDrainedBatch(t *testing.T) {
 // device has no work it could ever do. It must come back closed (no worker, no registry
 // entry) instead of starting a loopHandle that only the caller's queue.Close can end.
 func TestRound24NewOutboundQueueAfterDeviceCloseIsAlreadyClosed(t *testing.T) {
+	beforeWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
 	device := NewMemoryTun(MemoryTunOptions{MTU: 1500, BatchSize: 4, MaxQueuedBytes: 1 << 20, Outbound: func([]*buf.Buffer) {}})
 	waitForCondition(t, "the default queue worker to start", 2*time.Second, func() bool {
-		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") >= 1
+		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") >= beforeWorkers+1
 	})
-	createdWorkers := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
 	if err := device.Close(); err != nil {
 		t.Fatalf("device Close: %v", err)
 	}
 	waitForCondition(t, "the default queue worker to exit after device Close", 2*time.Second, func() bool {
-		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") == createdWorkers-1
+		return countGoRoutinesMatching("(*OutboundQueue).loopHandle") == beforeWorkers
 	})
 	before := countGoRoutinesMatching("(*OutboundQueue).loopHandle")
 	beforeRegistry := device.queueCountForTest()

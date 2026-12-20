@@ -220,8 +220,13 @@ func TestRound24PressureTCPFlowChurn(t *testing.T) {
 	}
 	const (
 		capacity = 1024
-		batch    = 1024
-		rounds   = 30
+		// flowHoldCapacity is 512: a stage holding more than that many packets awaiting
+		// asynchronous judgement drops the surplus SYN by design (TestA01 documents the
+		// stage budget). Keep each round at the budget so this probe measures flow-table
+		// reclaim, not the deliberate judgement-overload drop.
+		half   = 512
+		batch  = 2 * half
+		rounds = 30
 	)
 	handler := &a01FlowHandler{}
 	peer := newA01Peer(t, handler, capacity)
@@ -232,13 +237,15 @@ func TestRound24PressureTCPFlowChurn(t *testing.T) {
 	peakHighWater := 0
 	for round := 0; round < rounds; round++ {
 		first := round * batch
-		syns := make([][]byte, 0, batch)
-		for index := 0; index < batch; index++ {
-			syns = append(syns, a01TCPPacket(a01BasePort+uint16(first+index), a01ClientISN, 0, header.TCPFlagSyn))
+		for part := 0; part < 2; part++ {
+			syns := make([][]byte, 0, half)
+			for index := 0; index < half; index++ {
+				syns = append(syns, a01TCPPacket(a01BasePort+uint16(first+part*half+index), a01ClientISN, 0, header.TCPFlagSyn))
+			}
+			peer.writeAll(t, syns)
+			peer.waitIdle(t)
+			peer.waitAccepted(t, int64(first+part*half+half))
 		}
-		peer.writeAll(t, syns)
-		peer.waitIdle(t)
-		peer.waitAccepted(t, int64(first+batch))
 		live := peer.liveFlows()
 		if len(live) != batch {
 			t.Fatalf("round %d: %d flows reached the table, want %d", round, len(live), batch)
@@ -525,6 +532,16 @@ func TestRound24PressureReadPoolReclaimsUnderSteadyTraffic(t *testing.T) {
 	if grown.target <= goReadBatchFloor {
 		t.Fatalf("the burst only grew the read pool to %d (floor %d)", grown.target, goReadBatchFloor)
 	}
+	// Drop any settlements that queued while the burst was still being counted, so the one
+	// this phase accepts is one decided after the pressure was published.
+drainSettlements:
+	for {
+		select {
+		case <-fixture.settles:
+		default:
+			break drainSettlements
+		}
+	}
 	materializedBefore, releasedBefore := fixture.io.slots.snapshot()
 
 	pressure.Store(int32(MemoryPressureWarning))
@@ -535,10 +552,13 @@ func TestRound24PressureReadPoolReclaimsUnderSteadyTraffic(t *testing.T) {
 		}
 		select {
 		case settlement := <-fixture.settles:
-			if settlement.target == goReadBatchFloor {
+			// Only a window that actually carried frames is evidence about pressure with
+			// traffic flowing: an empty window settles to the floor on its own (and is a
+			// no-op release when the previous settlement already returned the slots).
+			if settlement.target == goReadBatchFloor && settlement.frames > 0 {
 				materialized, released := fixture.io.slots.snapshot()
 				if released <= releasedBefore {
-					t.Fatalf("pressure settlement did not release slots: released %d -> %d (materialized %d -> %d)", releasedBefore, released, materializedBefore, materialized)
+					t.Fatalf("pressure settlement did not release slots: released %d -> %d (materialized %d -> %d) settlement frames=%d target=%d", releasedBefore, released, materializedBefore, materialized, settlement.frames, settlement.target)
 				}
 				t.Logf("steady traffic with pressure: grew to %d (frames=%d), settled to %d (frames=%d), slots materialized %d->%d released %d->%d",
 					grown.target, grown.frames, settlement.target, settlement.frames, materializedBefore, materialized, releasedBefore, released)
