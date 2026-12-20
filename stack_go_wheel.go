@@ -58,7 +58,20 @@ func (w *goWheel) cancel(node *goWheelNode) {
 }
 
 func (w *goWheel) file(node *goWheelNode) {
-	tick := max((node.deadline+goWheelTick-1)/goWheelTick, w.currentTick+1)
+	w.fileFrom(node, w.currentTick+1)
+}
+
+// fileFrom files node for the tick of its deadline, but not before earliest.
+//
+// The ordinary schedule path passes currentTick+1 because a newly scheduled node must not
+// run inside the tick that is already being processed. A boundary refile inside advance is
+// different: the slot for the boundary tick has NOT been fired yet (advance refiles the
+// level-1/overflow slot first and calls fireSlot after), so a node whose deadline is
+// exactly this boundary must be filed into the level-0 slot that is about to fire. Passing
+// currentTick+1 there pushed such a node (every deadline on a 128-tick block boundary, or
+// on the 8192-tick rotation boundary) one tick past its deadline.
+func (w *goWheel) fileFrom(node *goWheelNode, earliest int64) {
+	tick := max((node.deadline+goWheelTick-1)/goWheelTick, earliest)
 	var slot **goWheelNode
 	if tick-w.currentTick < goWheelLevel0Slots {
 		slot = &w.level0[tick%goWheelLevel0Slots]
@@ -146,7 +159,7 @@ func (w *goWheel) refile(slot **goWheelNode) {
 		if node.level == goWheelLevel1 {
 			w.level1Count--
 		}
-		w.file(node)
+		w.fileFrom(node, w.currentTick)
 	}
 }
 
