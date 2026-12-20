@@ -18,10 +18,6 @@ func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
 	}
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
-	priority := r.androidVPNServiceRulePriority()
-	r.cleanupStaleRouteRules(priority, 0)
-	r.cleanupStaleRouteRules(priority+1, 0)
-	r.cleanupStaleRouteRules(priority+2, 0)
 	r.bypassRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.redirectRouteTableIndex, r.tproxyRouteTableIndex)
 	r.bypassAddresses = addresses
 	err := r.rebuildBypassRouteLocked()

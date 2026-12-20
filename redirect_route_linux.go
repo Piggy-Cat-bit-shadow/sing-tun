@@ -29,10 +29,6 @@ func (r *autoRedirect) setupRedirectRoutes(addresses routeAddresses) error {
 	defer r.redirectRouteAccess.Unlock()
 	r.redirectRoutesActive = false
 	r.cleanupRedirectRoutesLocked()
-	r.cleanupStaleRouteRules(redirectRouteRulePriority, 0)
-	if r.tproxyEnabled() {
-		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tproxyMark)
-	}
 	r.redirectRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.tproxyRouteTableIndex)
 	defer func() {
 		if err != nil {
@@ -162,7 +158,12 @@ func (r *autoRedirect) cleanupRedirectRoutesLocked() {
 		&netlink.Route{Table: r.redirectRouteTableIndex},
 		netlink.RT_FILTER_TABLE)
 	for _, route := range routes {
-		_ = netlink.RouteDel(&route)
+		// Only the two local-loopback routes installed by reconcileRedirectRoutesLocked
+		// belong to this instance. A colliding program may use the same table number;
+		// deleting every route in the table would hand it our teardown.
+		if _, owned := redirectRouteKeyFromRoute(route); owned {
+			_ = netlink.RouteDel(&route)
+		}
 	}
 	if r.enableIPv4 {
 		rule := netlink.NewRule()
@@ -182,6 +183,8 @@ func (r *autoRedirect) cleanupRedirectRoutesLocked() {
 		flushRouteTable(r.tproxyRouteTableIndex)
 		_ = netlink.RuleDel(r.tproxyRouteRule())
 	}
+	r.redirectRouteTableIndex = 0
+	r.tproxyRouteTableIndex = 0
 }
 
 func (r *autoRedirect) reconcileTunFallbackRoutes(addresses routeAddresses) error {
@@ -443,26 +446,6 @@ func flushRouteTableFamily(tableIndex int, family int) {
 			route.Dst = defaultDestination(family)
 		}
 		_ = netlink.RouteDel(route)
-	}
-}
-
-func (r *autoRedirect) cleanupStaleRouteRules(priority int, mark uint32) {
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		rules, err := netlink.RuleListFiltered(family,
-			&netlink.Rule{Priority: priority},
-			netlink.RT_FILTER_PRIORITY)
-		if err != nil {
-			continue
-		}
-		for index := range rules {
-			staleRule := &rules[index]
-			if staleRule.Mark != mark || staleRule.Table <= 255 {
-				continue
-			}
-			flushRouteTable(staleRule.Table)
-			staleRule.MarkSet = staleRule.Mark != 0
-			_ = netlink.RuleDel(staleRule)
-		}
 	}
 }
 
