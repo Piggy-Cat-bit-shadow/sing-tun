@@ -52,6 +52,8 @@ type autoRedirect struct {
 	bypassRouteActive            bool
 	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
+	bypassInstalledRules         []*netlink.Rule
+	bypassInstalledRoutes        []netlink.Route
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
 	enableIPv6                   bool

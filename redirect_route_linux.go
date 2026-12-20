@@ -438,25 +438,6 @@ func routeTableOccupied(tableIndex int) bool {
 	return false
 }
 
-func flushRouteTable(tableIndex int) {
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		flushRouteTableFamily(tableIndex, family)
-	}
-}
-
-func flushRouteTableFamily(tableIndex int, family int) {
-	routes, _ := netlink.RouteListFiltered(family,
-		&netlink.Route{Table: tableIndex},
-		netlink.RT_FILTER_TABLE)
-	for index := range routes {
-		route := &routes[index]
-		if route.Dst == nil {
-			route.Dst = defaultDestination(family)
-		}
-		_ = netlink.RouteDel(route)
-	}
-}
-
 func defaultDestination(family int) *net.IPNet {
 	if family == unix.AF_INET6 {
 		return &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
