@@ -214,6 +214,9 @@ func (p *round24MixedPeer) reset(t *testing.T, ports []uint16) {
 // reclaim mechanism. The flow table must be empty, the engine idle and the goroutine
 // count back at baseline after the churn. It also observes the flow-map high-water
 // shrink: the peak bucket array must actually be handed back once the table drains.
+// That rebuild may legitimately happen mid-drain (at most a quarter of the peak), in
+// which case the small rebuilt map keeps a high-water below flowTableRebuildFloor and the
+// hysteresis design does not rebuild it again - see the assertion after the churn.
 func TestRound24PressureTCPFlowChurn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("20x1024 established short TCP flows")
@@ -282,11 +285,23 @@ func TestRound24PressureTCPFlowChurn(t *testing.T) {
 	if peakHighWater < flowTableRebuildFloor {
 		t.Fatalf("flow high-water %d never reached the rebuild floor; shrink was not exercised", peakHighWater)
 	}
-	waitForCondition(t, "the flow directory map to shrink after the peak", 5*time.Second, func() bool {
+	// A rebuild happens at the first load-window boundary (updateLoad) where the table is at
+	// most a quarter of its high-water. Under -race that boundary can fall mid-drain: the
+	// rebuild then leaves flowsHighWater at the surviving count (observed 52/112/161), which
+	// is below flowTableRebuildFloor; by the hysteresis design ("a small table is never
+	// rebuilt") that small map is not rebuilt again to zero. Demanding flowsHighWater == 0
+	// therefore asserted a single rebuild landing exactly at an empty table - not the
+	// contract. Assert instead that the peak was actually handed back: highWater was reset
+	// by a rebuild to at most peak/ratio (without a rebuild it stays at peakHighWater), and
+	// the live table is empty.
+	waitForCondition(t, "the flow directory map to shrink below its rebuild ratio after the peak", 5*time.Second, func() bool {
 		peer.stack.directory.access.RLock()
 		defer peer.stack.directory.access.RUnlock()
-		return peer.stack.directory.flowsHighWater == 0 && len(peer.stack.directory.flows) == 0
+		return len(peer.stack.directory.flows) == 0 && peer.stack.directory.flowsHighWater <= peakHighWater/flowTableRebuildRatio
 	})
+	peer.stack.directory.access.RLock()
+	shrunkHighWater := peer.stack.directory.flowsHighWater
+	peer.stack.directory.access.RUnlock()
 	deadline := time.Now().Add(5 * time.Second)
 	for runtime.NumGoroutine() > baselineGoroutines+8 {
 		if time.Now().After(deadline) {
@@ -294,8 +309,46 @@ func TestRound24PressureTCPFlowChurn(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	t.Logf("TCP churn: flows=%d rounds=%d peakHighWater=%d (floor=%d) elapsed=%s end flows=%d dispatchers=%d goroutines=%d->%d",
-		rounds*batch, rounds, peakHighWater, flowTableRebuildFloor, elapsed.Round(time.Millisecond), peer.flowCount(), TCPDispatcherStats().TCPActive, baselineGoroutines, runtime.NumGoroutine())
+	t.Logf("TCP churn: flows=%d rounds=%d peakHighWater=%d shrunkTo=%d (ratio bound=%d floor=%d) elapsed=%s end flows=%d dispatchers=%d goroutines=%d->%d",
+		rounds*batch, rounds, peakHighWater, shrunkHighWater, peakHighWater/flowTableRebuildRatio, flowTableRebuildFloor, elapsed.Round(time.Millisecond), peer.flowCount(), TCPDispatcherStats().TCPActive, baselineGoroutines, runtime.NumGoroutine())
+}
+
+// TestRound24FlowHighWaterHysteresisAfterIntermediateShrink pins the behaviour that made
+// the churn oracle above flaky under -race: once a rebuild lands while the table is at
+// most a quarter of its high-water, flowsHighWater becomes that (small) surviving count.
+// It is then below flowTableRebuildFloor and the existing hysteresis contract refuses
+// further rebuilds of the small map - even after the last entry is removed. The peak
+// bucket array was already handed back by the first rebuild; only the final zero is not
+// promised. This is deterministic (same white-box style as flow_directory_high_water_test).
+func TestRound24FlowHighWaterHysteresisAfterIntermediateShrink(t *testing.T) {
+	directory := newTestFlowDirectory()
+	fillFlowDirectory(directory, flowTableRebuildFloor)
+	keep := flowTableRebuildFloor / flowTableRebuildRatio / 2
+	drainFlowsTo(directory, keep)
+	directory.access.Lock()
+	rebuilt := directory.rebuildFlowsLocked()
+	directory.access.Unlock()
+	if rebuilt == nil {
+		t.Fatalf("a %d-entry table at %d entries was not rebuilt", flowTableRebuildFloor, keep)
+	}
+	if got := directory.flowsHighWater; got != keep {
+		t.Fatalf("highWater after the intermediate rebuild = %d, want %d", got, keep)
+	}
+	if keep >= flowTableRebuildFloor {
+		t.Fatalf("fixture keep=%d is not below the floor %d", keep, flowTableRebuildFloor)
+	}
+	drainFlowsTo(directory, 0)
+	directory.access.Lock()
+	rebuilt = directory.rebuildFlowsLocked()
+	directory.access.Unlock()
+	if rebuilt != nil {
+		t.Fatal("the small rebuilt map was rebuilt again below the rebuild floor")
+	}
+	if got := directory.flowsHighWater; got != keep {
+		t.Fatalf("highWater after draining to zero = %d, want the small %d (floor %d)", got, keep, flowTableRebuildFloor)
+	}
+	t.Logf("flow high-water hysteresis: peak=%d intermediateRebuild=%d afterDrainTo0=%d (floor=%d)",
+		flowTableRebuildFloor, keep, directory.flowsHighWater, flowTableRebuildFloor)
 }
 
 // TestRound24PressureUDPFlowChurn is the UDP leg: 20,000 distinct UDP sessions through
@@ -418,15 +471,24 @@ func TestRound24PressureLongLivedPlusShortFlows(t *testing.T) {
 		peer.waitDispatchers(t, longCount)
 	}
 	// The four long-lived flows still exist, every short flow is gone, and the table has
-	// shrunk its high-water around the survivors (4 <= peak/4).
+	// shrunk its high-water around the survivors. The rebuild may land at any length at
+	// most a quarter of the peak (4..256): once flowsHighWater drops below the rebuild
+	// floor the small rebuilt map is not rebuilt again (hysteresis), so final high-water
+	// need not be exactly 4. What must hold is that a rebuild happened (it is <= peak/4,
+	// not the peak 1024) and the live table is exactly the four long-lived flows.
 	if got := peer.flowCount(); got != longCount {
 		t.Fatalf("after short churn the table holds %d flows, want the %d long-lived", got, longCount)
 	}
 	waitForCondition(t, "the flow table to shrink around the long-lived survivors", 5*time.Second, func() bool {
 		peer.stack.directory.access.RLock()
 		defer peer.stack.directory.access.RUnlock()
-		return peer.stack.directory.flowsHighWater == longCount && len(peer.stack.directory.flows) == longCount
+		highWater := peer.stack.directory.flowsHighWater
+		return len(peer.stack.directory.flows) == longCount &&
+			highWater >= longCount && highWater <= capacity/flowTableRebuildRatio
 	})
+	peer.stack.directory.access.RLock()
+	shrunkHighWater := peer.stack.directory.flowsHighWater
+	peer.stack.directory.access.RUnlock()
 	close(hold)
 	peer.reset(t, longPorts)
 	peer.waitFlowCount(t, 0)
@@ -437,8 +499,8 @@ func TestRound24PressureLongLivedPlusShortFlows(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	t.Logf("long+short: long=%d shortPerRound=%d rounds=%d establishedShort=%d peakHighWaterShrunkTo=4 flows=%d dispatchers=%d",
-		longCount, shortBatch, rounds, establishedShort, peer.flowCount(), TCPDispatcherStats().TCPActive)
+	t.Logf("long+short: long=%d shortPerRound=%d rounds=%d establishedShort=%d peakHighWaterShrunkTo=%d (ratio bound=%d) flows=%d dispatchers=%d",
+		longCount, shortBatch, rounds, establishedShort, shrunkHighWater, capacity/flowTableRebuildRatio, peer.flowCount(), TCPDispatcherStats().TCPActive)
 }
 
 // TestRound24PressureRepeatedEngineLifecycle creates and closes a MemoryTun, a
