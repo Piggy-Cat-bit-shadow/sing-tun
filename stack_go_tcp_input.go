@@ -742,6 +742,16 @@ func (e *goEngine) acceptFin(conn *GoConn) {
 	conn.oooRanges = nil
 	conn.receiveNext++
 	conn.receiveNextAck.Store(conn.receiveNext)
+	if conn.publishedEdge < conn.receiveNext {
+		// A FIN accepted on the last byte inside the advertised window (it was sent on the
+		// segment that filled the window exactly) advances RCV.NXT past the advertised right
+		// edge. Move the edge with it so the window stays a zero window at RCV.NXT instead of
+		// one that ends before RCV.NXT: the latter rejects the peer's pure ACK (SEG.SEQ ==
+		// RCV.NXT, SEG.LEN == 0), including the ACK of our own FIN, for as long as the reader
+		// leaves data buffered.
+		conn.publishedEdge = conn.receiveNext
+		conn.receiveEdge.Store(conn.receiveNext)
+	}
 	conn.publishReceiveWindow()
 	if conn.readerParked.Load() {
 		conn.signalReader()
