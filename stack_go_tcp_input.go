@@ -993,6 +993,9 @@ func (e *goEngine) maybeSendFin(conn *GoConn) {
 	// peer's advertised window. The peer reopens the window with an ACK, and input
 	// processing calls this again, so a deferred FIN is not lost.
 	if buffered >= conn.sendUnacked.Load()+conn.peerWindow {
+		// The FIN is deferred until the peer reopens its window; arm the zero-window probe so
+		// the deferral is not waiting for a window update that may already have been lost.
+		e.updatePersist(conn)
 		return
 	}
 	conn.finOffset = buffered
@@ -1224,7 +1227,10 @@ func (e *goEngine) rearmRetransmit(conn *GoConn) {
 }
 
 func (c *GoConn) persistNeeded() bool {
-	return c.peerWindow == 0 && (c.bufferedTail.Load() > c.sendUnacked.Load() || (c.finSent && !c.finAcked))
+	// A pending FIN that cannot be sent yet (it takes sequence space and the peer's window is
+	// closed) has no outstanding data and therefore no retransmission timer: it still needs the
+	// zero-window probe, or a lost window update leaves it waiting for the peer forever.
+	return c.peerWindow == 0 && (c.bufferedTail.Load() > c.sendUnacked.Load() || (c.finPending && !c.finSent) || (c.finSent && !c.finAcked))
 }
 
 func (e *goEngine) updatePersist(conn *GoConn) {
