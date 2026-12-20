@@ -359,7 +359,9 @@ func (t *NativeTun) Start() error {
 	}
 	if t.options.FileDescriptor == 0 {
 		if !t.options.EXP_ExternalConfiguration && t.options.NetNs == "" {
-			t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
+			if t.options.InterfaceMonitor != nil {
+				t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
+			}
 		}
 		err := runInNetworkNamespace(t.options.NetNs, t.start)
 		if err != nil {
