@@ -54,6 +54,11 @@ type NativeTun struct {
 	gro                 groDisablementFlags
 	txChecksumOffload   bool
 	updateAccess        sync.Mutex
+	// owner is the FRA_PROTOCOL / route protocol tag of every policy object this instance
+	// installed. It is allocated when the device is created and never guessed from a priority.
+	owner         uint8
+	ownerReleased bool
+	started       bool
 }
 
 func New(options Options) (Tun, error) {
@@ -76,6 +81,13 @@ func New(options Options) (Tun, error) {
 			err = nativeTun.configure(tunLink)
 			if err != nil {
 				return nil, E.Errors(err, unix.Close(tunFd))
+			}
+			if !options.EXP_ExternalConfiguration {
+				owner, ownerErr := acquireLinuxOwner()
+				if ownerErr != nil {
+					return nil, E.Errors(ownerErr, unix.Close(tunFd))
+				}
+				nativeTun.owner = owner
 			}
 			return nativeTun, nil
 		})
@@ -367,6 +379,12 @@ func (t *NativeTun) Start() error {
 }
 
 func (t *NativeTun) start() error {
+	if t.started {
+		return nil
+	}
+	if t.ownerReleased {
+		return os.ErrClosed
+	}
 	tunLink, err := linuxLinkByName(t.options.Name)
 	if err != nil {
 		return E.Cause(err, "find tun interface")
@@ -412,32 +430,34 @@ func (t *NativeTun) start() error {
 	if err != nil {
 		return E.Cause(err, "build routes")
 	}
-	err = addRoutes(routes)
+	addedRoutes, err := addRoutes(routes, t.owner)
 	if err != nil {
-		_ = removeRoutes(routes)
 		return E.Cause(err, "set routes")
+	}
+	rollbackRoutes := func() error {
+		return removeRoutesOwned(addedRoutes, t.owner)
 	}
 
 	err = t.unsetRules()
 	if err != nil {
-		return E.Cause(err, "cleanup rules")
+		return E.Errors(E.Cause(err, "cleanup rules"), rollbackRoutes())
 	}
-	err = addRules(t.options.rules())
+	err = addRules(t.options.rules(), t.owner)
 	if err != nil {
-		_ = t.unsetRules()
-		return E.Cause(err, "set rules")
+		return E.Errors(E.Cause(err, "set rules"), t.unsetRules(), rollbackRoutes())
 	}
 
 	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
 		err = t.setSearchDomainForSystemdResolved()
 		if err != nil {
-			return E.Cause(err, "set search domain")
+			return E.Errors(E.Cause(err, "set search domain"), t.unsetRules(), rollbackRoutes())
 		}
 	}
 
 	if t.options.AutoRoute && runtime.GOOS == "android" {
 		t.interfaceCallback = t.options.InterfaceMonitor.RegisterCallback(t.routeUpdate)
 	}
+	t.started = true
 	return nil
 }
 
@@ -450,18 +470,28 @@ func (t *NativeTun) Close() error {
 	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
+	if t.ownerReleased {
+		return common.Close(common.PtrOrNil(t.tunFile))
+	}
 	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
 		t.unsetSearchDomainForSystemdResolved()
 	}
-	return E.Errors(runInNetworkNamespace(t.options.NetNs, func() error {
+	closeErr := runInNetworkNamespace(t.options.NetNs, func() error {
 		tunLink, err := linuxLinkByName(t.options.Name)
 		if err != nil {
 			return E.Errors(E.Cause(err, "find tun interface"), t.unsetRules())
 		}
-		routes, err := t.options.routes(tunLink)
+		ownedRoutes, err := installedOwnedRoutes(tunLink.Attrs().Index, t.options.IPRoute2TableIndex, t.owner)
 		addresses := slices.Concat(t.options.Inet4Address, t.options.Inet6Address)
-		return E.Errors(t.unsetRules(), err, removeRoutes(routes), updateAddresses(tunLink, addresses, nil))
-	}), common.Close(common.PtrOrNil(t.tunFile)))
+		return E.Errors(t.unsetRules(), err, removeRoutesOwned(ownedRoutes, t.owner), updateAddresses(tunLink, addresses, nil))
+	})
+	t.started = false
+	fileErr := common.Close(common.PtrOrNil(t.tunFile))
+	if closeErr == nil {
+		releaseLinuxOwner(t.owner)
+		t.ownerReleased = true
+	}
+	return E.Errors(closeErr, fileErr)
 }
 
 func (t *NativeTun) Read(p []byte) (n int, err error) {
@@ -709,6 +739,9 @@ func updateAddresses(tunLink netlink.Link, previous, addresses []netip.Prefix) e
 func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 	t.updateAccess.Lock()
 	defer t.updateAccess.Unlock()
+	if t.ownerReleased {
+		return os.ErrClosed
+	}
 	if t.options.FileDescriptor > 0 {
 		return nil
 	} else if t.options.EXP_ExternalConfiguration {
@@ -723,7 +756,7 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		if err = applyLinuxOptionsUpdate(tunLink, t.options, tunOptions); err != nil {
+		if err = applyLinuxOptionsUpdate(tunLink, t.options, tunOptions, t.owner); err != nil {
 			// The transaction rolled its completed steps back on failure; t.options still describes
 			// the previous state and a same-value retry replays the whole transition.
 			return err
@@ -749,6 +782,12 @@ func (r linuxRoute) netlinkRoute() *netlink.Route {
 	}
 }
 
+func (r linuxRoute) netlinkRouteOwned(owner uint8) *netlink.Route {
+	route := r.netlinkRoute()
+	route.Protocol = netlink.RouteProtocol(owner)
+	return route
+}
+
 func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
 	filter := &netlink.Route{Table: table, LinkIndex: tunLink.Attrs().Index}
 	routes, err := linuxRouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
@@ -763,6 +802,39 @@ func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
 		gateway, _ := netipx.FromStdIP(it.Gw)
 		return linuxRoute{destination: destination, gateway: gateway, linkIndex: it.LinkIndex, table: it.Table}
 	}), nil
+}
+
+// installedOwnedRoutes returns only the routes carrying this TUN's originator protocol. Route
+// protocol is Linux's per-route originator metadata (the same field iproute2 calls proto); it is
+// not part of route lookup. It lets cleanup distinguish a route this instance added from an
+// identical pre-existing route, including after options updates that changed the desired set.
+func installedOwnedRoutes(linkIndex, table int, owner uint8) ([]linuxRoute, error) {
+	if owner == 0 {
+		return nil, nil
+	}
+	filter := &netlink.Route{Table: table, LinkIndex: linkIndex}
+	routes, err := linuxRouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	if err != nil {
+		return nil, E.Cause(err, "list owned routes")
+	}
+	var owned []linuxRoute
+	for _, it := range routes {
+		if uint8(it.Protocol) != owner {
+			continue
+		}
+		if it.Dst == nil {
+			it.Dst = defaultDestination(it.Family)
+		}
+		destination, _ := netipx.FromStdIPNet(it.Dst)
+		gateway, _ := netipx.FromStdIP(it.Gw)
+		owned = append(owned, linuxRoute{
+			destination: destination,
+			gateway:     gateway,
+			linkIndex:   it.LinkIndex,
+			table:       it.Table,
+		})
+	}
+	return owned, nil
 }
 
 func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
@@ -1258,14 +1330,26 @@ func (o *Options) rules() []*netlink.Rule {
 	return rules
 }
 
-func addRoutes(routes []linuxRoute) error {
+func addRoutes(routes []linuxRoute, owner uint8) ([]linuxRoute, error) {
+	var added []linuxRoute
 	for _, route := range routes {
-		err := netlink.RouteAdd(route.netlinkRoute())
+		err := linuxRouteAdd(route.netlinkRouteOwned(owner))
 		if err != nil {
-			return E.Cause(err, "add route ", route.destination)
+			if linuxAlreadyExists(err) {
+				// Another owner's route with this exact key is not ours to replace or delete.
+				// The same error from a route that already carries our protocol is a repeated
+				// add after a partial failure, which is already at the desired state.
+				existing, listErr := installedOwnedRoutes(route.linkIndex, route.table, owner)
+				if listErr == nil && slices.Contains(existing, route) {
+					continue
+				}
+			}
+			rollbackErr := removeRoutesOwned(added, owner)
+			return added, E.Errors(E.Cause(err, "add route ", route.destination), rollbackErr)
 		}
+		added = append(added, route)
 	}
-	return nil
+	return added, nil
 }
 
 func removeRoutes(routes []linuxRoute) error {
@@ -1273,6 +1357,17 @@ func removeRoutes(routes []linuxRoute) error {
 	for _, route := range routes {
 		deleteErr := linuxRouteDel(route.netlinkRoute())
 		if deleteErr != nil {
+			err = E.Errors(err, E.Cause(deleteErr, "delete route ", route.destination))
+		}
+	}
+	return err
+}
+
+func removeRoutesOwned(routes []linuxRoute, owner uint8) error {
+	var err error
+	for _, route := range routes {
+		deleteErr := linuxRouteDel(route.netlinkRouteOwned(owner))
+		if deleteErr != nil && !linuxMissing(deleteErr) {
 			err = E.Errors(err, E.Cause(deleteErr, "delete route ", route.destination))
 		}
 	}
@@ -1287,9 +1382,9 @@ func ruleDifference(rules, excluded []*netlink.Rule) []*netlink.Rule {
 	})
 }
 
-func addRules(rules []*netlink.Rule) error {
+func addRules(rules []*netlink.Rule, owner uint8) error {
 	for i, rule := range rules {
-		_, err := addLinuxRule(rule)
+		_, err := addLinuxRule(rule, owner)
 		if err != nil {
 			return E.Cause(err, "add rule ", i, "/", len(rules))
 		}
@@ -1301,40 +1396,36 @@ func (t *NativeTun) unsetRules() error {
 	if t.options.FileDescriptor > 0 {
 		return nil
 	}
-	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && t.options.IPRoute2TableIndex != 0 {
-		// Delete by the rule's own identity (family, output interface, table) instead of a
-		// remembered priority: the rule this instance created is exactly the one for its table on
-		// its interface, and a missing rule is not an error on a repeated cleanup.
-		err := linuxRuleDel(t.ipv6RuleDelete())
-		if err != nil && !errors.Is(err, unix.ENOENT) {
-			return E.Cause(err, "unset rule6")
+	if t.owner == 0 || t.ownerReleased {
+		return nil
+	}
+	// Rules are owned by the FRA_PROTOCOL tag allocated to this TUN, not by a priority range.
+	// Priority is ordering, and several of the rules that must be cleaned up (including rules
+	// that carry no table or interface name) share a priority with unrelated programs and with
+	// another TUN instance. List by ownership and delete each rule's complete identity.
+	ruleList, err := linuxRuleList(netlink.FAMILY_ALL)
+	if err != nil {
+		return E.Cause(err, "list rules")
+	}
+	var errs error
+	for _, ownedRule := range ruleList {
+		if ownedRule.Owner != t.owner {
+			continue
+		}
+		ruleToDel := ownedRule.Rule
+		err = linuxRuleDel(&ruleToDel, ownedRule.Owner)
+		if err != nil && !linuxMissing(err) {
+			errs = E.Errors(errs, E.Cause(err, "unset rule ", ruleToDel.Priority, " for ", ruleToDel.Family))
 		}
 	}
-	if t.options.AutoRoute {
-		ruleList, err := linuxRuleList(netlink.FAMILY_ALL)
-		if err != nil {
-			return E.Cause(err, "list rules")
-		}
-		for _, rule := range ruleList {
-			ruleStart := t.options.IPRoute2RuleIndex
-			ruleEnd := ruleStart + 10
-			if rule.Priority >= ruleStart && rule.Priority <= ruleEnd || (t.options.AutoRedirectMarkMode && rule.Priority == t.options.IPRoute2AutoRedirectFallbackRuleIndex) {
-				ruleToDel := netlink.NewRule()
-				ruleToDel.Family = rule.Family
-				ruleToDel.Priority = rule.Priority
-				err = linuxRuleDel(ruleToDel)
-				if err != nil {
-					return E.Cause(err, "unset rule ", rule.Priority, " for ", rule.Family)
-				}
-			}
-		}
-	}
-	return nil
+	return errs
 }
 
 func (t *NativeTun) resetRules() error {
-	t.unsetRules()
-	return addRules(t.options.rules())
+	if err := t.unsetRules(); err != nil {
+		return err
+	}
+	return addRules(t.options.rules(), t.owner)
 }
 
 func (t *NativeTun) routeUpdate(_ *control.Interface, flags int) {

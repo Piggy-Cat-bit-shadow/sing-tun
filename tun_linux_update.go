@@ -17,9 +17,9 @@ import (
 // pure-logic convergence tests replace them with an in-memory netlink model.
 var (
 	linuxLinkByName        = netlink.LinkByName
-	linuxRuleList          = netlink.RuleList
-	linuxRuleDel           = netlink.RuleDel
-	linuxRuleAdd           = netlink.RuleAdd
+	linuxRuleList          = linuxRuleListOwned
+	linuxRuleDel           = linuxRuleDelOwned
+	linuxRuleAdd           = linuxRuleAddOwned
 	linuxRouteAdd          = netlink.RouteAdd
 	linuxRouteDel          = netlink.RouteDel
 	linuxRouteListFiltered = netlink.RouteListFiltered
@@ -122,11 +122,11 @@ func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []net
 
 // addLinuxRule is the single-rule half of addRules with an explicit "was it actually added"
 // answer for the update transaction.
-func addLinuxRule(rule *netlink.Rule) (bool, error) {
+func addLinuxRule(rule *netlink.Rule, owner uint8) (bool, error) {
 	if rule.Priority < 0 {
 		rule.Priority = nextIndex6()
 	}
-	err := linuxRuleAdd(rule)
+	err := linuxRuleAdd(rule, owner)
 	if err != nil {
 		if rule.Type == unix.FR_ACT_UNREACHABLE && errors.Is(err, unix.EAFNOSUPPORT) {
 			socketFd, socketErr := unix.Socket(rule.Family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
@@ -305,7 +305,7 @@ func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, ta
 // all and returns the original cause (joined with any rollback errors), leaving the previous
 // options cache accurate for a same-value retry. Additions/removals treat the already-there and
 // already-gone cases idempotently, so replay after a failed rollback also converges.
-func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error {
+func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options, owner uint8) error {
 	oldAddresses := slices.Concat(previous.Inet4Address, previous.Inet6Address)
 	addresses := slices.Concat(next.Inet4Address, next.Inet6Address)
 	oldRoutes, err := previous.routes(tunLink)
@@ -320,7 +320,7 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 	var undo optionUpdateUndo
 
 	for index, rule := range ruleDifference(oldRules, rules) {
-		err = linuxRuleDel(rule)
+		err = linuxRuleDel(rule, owner)
 		if err != nil {
 			if linuxMissing(err) {
 				continue
@@ -329,14 +329,24 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 		}
 		removed := rule
 		undo.push(func() error {
-			if restoreErr := linuxRuleAdd(removed); restoreErr != nil && !linuxAlreadyExists(restoreErr) {
+			if restoreErr := linuxRuleAdd(removed, owner); restoreErr != nil && !linuxAlreadyExists(restoreErr) {
 				return E.Cause(restoreErr, "restore rule")
 			}
 			return nil
 		})
 	}
+	// A route with the desired key can pre-exist (another program installed it, or an earlier
+	// owner left it). Start treats that as an error and leaves it in place; the update
+	// transaction must do the same instead of deleting an entry it did not create.
+	ownedRoutes, err := installedOwnedRoutes(tunLink.Attrs().Index, previous.IPRoute2TableIndex, owner)
+	if err != nil {
+		return undo.rollback(E.Cause(err, "list owned routes"))
+	}
 	for _, route := range difference(oldRoutes, routes) {
-		err = linuxRouteDel(route.netlinkRoute())
+		if !slices.Contains(ownedRoutes, route) {
+			continue
+		}
+		err = linuxRouteDel(route.netlinkRouteOwned(owner))
 		if err != nil {
 			if linuxMissing(err) {
 				continue
@@ -345,7 +355,7 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 		}
 		removed := route
 		undo.push(func() error {
-			if restoreErr := linuxRouteAdd(removed.netlinkRoute()); restoreErr != nil && !linuxAlreadyExists(restoreErr) {
+			if restoreErr := linuxRouteAdd(removed.netlinkRouteOwned(owner)); restoreErr != nil && !linuxAlreadyExists(restoreErr) {
 				return E.Cause(restoreErr, "restore route ", removed.destination)
 			}
 			return nil
@@ -383,7 +393,7 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 		}
 	}
 	for _, route := range difference(routes, oldRoutes) {
-		err = linuxRouteAdd(route.netlinkRoute())
+		err = linuxRouteAdd(route.netlinkRouteOwned(owner))
 		if err != nil {
 			if linuxAlreadyExists(err) {
 				continue
@@ -392,18 +402,18 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options) error
 		}
 		added := route
 		undo.push(func() error {
-			if restoreErr := linuxRouteDel(added.netlinkRoute()); restoreErr != nil && !linuxMissing(restoreErr) {
+			if restoreErr := linuxRouteDel(added.netlinkRouteOwned(owner)); restoreErr != nil && !linuxMissing(restoreErr) {
 				return E.Cause(restoreErr, "rollback delete route ", added.destination)
 			}
 			return nil
 		})
 	}
 	for index, rule := range ruleDifference(rules, oldRules) {
-		added, addErr := addLinuxRule(rule)
+		added, addErr := addLinuxRule(rule, owner)
 		if added {
 			addedRule := rule
 			undo.push(func() error {
-				if restoreErr := linuxRuleDel(addedRule); restoreErr != nil && !linuxMissing(restoreErr) {
+				if restoreErr := linuxRuleDel(addedRule, owner); restoreErr != nil && !linuxMissing(restoreErr) {
 					return E.Cause(restoreErr, "rollback delete rule")
 				}
 				return nil
