@@ -28,6 +28,7 @@ python scripts/maintenance-census.py --selftest
 
 | 坐标 | 机制 | 所有权与结束方式 |
 | --- | --- | --- |
+| `monitor_darwin_loop.go:213` | Darwin 路由 socket 读错误后的重连退避 `NewTimer` | 单次等待：`done` 关闭（Close）时立即取消，`defer timer.Stop()`；重连失败按 1s 翻倍至 30s 退避；Close join 循环后不留下计时器 |
 | `monitor_linux.go:268` | 网络变化轮询的 `NewTimer(minDuration)` | `loopUpdate` 内的退避等待；函数返回时 `defer timer.Stop()`，`timerC` 只在需要时启用 |
 | `monitor_shared.go:104` | 网络变化合并的 `AfterFunc(1s)` | 由 `networkUpdateMonitor` 持有；`Close` 时 `Stop()` 并置 nil（见同文件 `checkUpdateTimer` 的清理分支） |
 | `stack_go_conn.go:750` | 优雅关闭的 linger `NewTimer` | 单次等待：`finAckedSignal`、`closeSignal` 或计时到；`defer timer.Stop()` |

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -18,85 +17,37 @@ import (
 )
 
 type networkUpdateMonitor struct {
-	access          sync.Mutex
-	callbacks       list.List[NetworkUpdateCallback]
-	routeSocketFile *os.File
-	closeOnce       sync.Once
-	done            chan struct{}
-	logger          logger.Logger
+	access    sync.Mutex
+	callbacks list.List[NetworkUpdateCallback]
+	logger    logger.Logger
+	loop      *darwinRouteLoop
 }
 
 func NewNetworkUpdateMonitor(logger logger.Logger) (NetworkUpdateMonitor, error) {
-	return &networkUpdateMonitor{
-		logger: logger,
-		done:   make(chan struct{}),
-	}, nil
+	monitor := &networkUpdateMonitor{logger: logger}
+	monitor.loop = newDarwinRouteLoop(openDarwinRouteSocket, darwinNetworkUpdate, monitor.emit, logger)
+	return monitor, nil
 }
 
 func (m *networkUpdateMonitor) Start() error {
-	go m.loopUpdate()
-	return nil
+	return m.loop.Start()
 }
 
-func (m *networkUpdateMonitor) loopUpdate() {
-	for {
-		select {
-		case <-m.done:
-			return
-		default:
-		}
-		err := m.loopUpdate0()
-		if err != nil {
-			m.logger.Error("listen network update: ", err)
-			return
-		}
-	}
+func (m *networkUpdateMonitor) Close() error {
+	return m.loop.Close()
 }
 
-func (m *networkUpdateMonitor) loopUpdate0() error {
+func openDarwinRouteSocket() (darwinRouteSocket, error) {
 	routeSocket, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	err = unix.SetNonblock(routeSocket, true)
 	if err != nil {
 		unix.Close(routeSocket)
-		return err
+		return nil, err
 	}
-	routeSocketFile := os.NewFile(uintptr(routeSocket), "route")
-	defer routeSocketFile.Close()
-	m.routeSocketFile = routeSocketFile
-	m.loopUpdate1(routeSocketFile)
-	return nil
-}
-
-func (m *networkUpdateMonitor) loopUpdate1(routeSocketFile *os.File) {
-	buffer := buf.NewPacket()
-	defer buffer.Release()
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-m.done:
-			routeSocketFile.Close()
-		case <-done:
-		}
-	}()
-	n, err := routeSocketFile.Read(buffer.FreeBytes())
-	close(done)
-	if err != nil {
-		return
-	}
-	buffer.Truncate(n)
-	if darwinNetworkUpdate(buffer.Bytes()) {
-		m.emit()
-	}
-}
-
-func (m *networkUpdateMonitor) Close() error {
-	m.closeOnce.Do(func() {
-		close(m.done)
-	})
-	return nil
+	return os.NewFile(uintptr(routeSocket), "route"), nil
 }
 
 func (m *defaultInterfaceMonitor) checkUpdate() error {
