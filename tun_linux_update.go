@@ -65,6 +65,7 @@ func linuxInstalledAddresses(tunLink netlink.Link) ([]netip.Prefix, error) {
 type linuxAddressChanges struct {
 	added   []netip.Prefix
 	removed []netip.Prefix
+	owner   uint8
 }
 
 func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []netip.Prefix) (func() error, error) {
@@ -318,7 +319,8 @@ func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, ta
 		if slices.Contains(current, state) {
 			continue
 		}
-		if !unrestricted && !linuxMissingRouteDependsOnRemovedAddresses(state, linkIndex, changes.removed) {
+		if !unrestricted && !linuxMissingRouteDependsOnRemovedAddresses(state, linkIndex, changes.removed) &&
+			!linuxOwnedPolicyRouteForChanges(state, linkIndex, changes.owner) {
 			continue
 		}
 		if addErr := linuxRouteAdd(state.netlinkRoute()); addErr != nil && !linuxAlreadyExists(addErr) {
@@ -412,6 +414,14 @@ func linuxMissingRouteDependsOnRemovedAddresses(state linuxRouteState, linkIndex
 	return false
 }
 
+// An owned policy route can be on-link (no gateway and no source beyond the interface address).
+// Removing the interface's last IPv4 address makes the kernel drop it even though neither its
+// gateway nor source points into the removed prefix. The FRA_PROTOCOL owner tag is the ownership
+// evidence: the tag is reserved for this TUN and is not shared with other managers.
+func linuxOwnedPolicyRouteForChanges(state linuxRouteState, linkIndex int, owner uint8) bool {
+	return owner != 0 && state.linkIndex == linkIndex && uint8(state.protocol) == owner
+}
+
 // applyLinuxOptionsUpdate applies one complete old -> next transition transactionally. Every
 // successful mutation registers its inverse before the next step can fail; a failure runs them
 // all and returns the original cause (joined with any rollback errors), leaving the previous
@@ -491,6 +501,7 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options, owner
 	}
 	var changes linuxAddressChanges
 	addressUndo, changes, err = updateLinuxAddressesTrackedChanges(tunLink, oldAddresses, addresses)
+	changes.owner = owner
 	addressChanges = changes
 	if err != nil {
 		if restoreErr := restoreAddressPhase(); restoreErr != nil {

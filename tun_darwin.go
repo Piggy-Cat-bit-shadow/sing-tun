@@ -70,6 +70,11 @@ type darwinRoute struct {
 	gateway        netip.Addr
 	interfaceIndex int
 	scoped         bool
+	// gatewayLink preserves a link-layer gateway (for example route.LinkAddr with Name and
+	// hardware address). originalMessage is the parsed RIB entry kept for rollback so the full
+	// sockaddr encoding and flags can be written back unchanged.
+	gatewayLink     *route.LinkAddr
+	originalMessage *route.RouteMessage
 }
 
 type iovecBuffer struct {
@@ -728,6 +733,31 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
 }
 
 func (r darwinRoute) exec(rtmType int) error {
+	routeMessage, err := r.routeMessage(rtmType)
+	if err != nil {
+		return err
+	}
+	request, err := routeMessage.Marshal()
+	if err != nil {
+		return err
+	}
+	return useSocket(unix.AF_ROUTE, unix.SOCK_RAW, 0, func(socketFd int) error {
+		return common.Error(unix.Write(socketFd, request))
+	})
+}
+
+// routeMessage builds the wire message for one route operation. A route read from the RIB and
+// kept for rollback is emitted from its original parsed message so a link-layer gateway and all
+// its sockaddr bytes/name, as well as the original flags, are not lost when reversing RTM_CHANGE.
+func (r darwinRoute) routeMessage(rtmType int) (*route.RouteMessage, error) {
+	if r.originalMessage != nil {
+		message := *r.originalMessage
+		message.Type = rtmType
+		message.Seq = 1
+		message.ID = 0
+		message.Err = nil
+		return &message, nil
+	}
 	routeMessage := route.RouteMessage{
 		Type:    rtmType,
 		Version: unix.RTM_VERSION,
@@ -742,7 +772,11 @@ func (r darwinRoute) exec(rtmType int) error {
 		routeMessage.Flags |= unix.RTF_IFSCOPE
 		routeMessage.Index = r.interfaceIndex
 	}
-	if !r.gateway.IsUnspecified() {
+	if r.gatewayLink != nil {
+		linkGateway := *r.gatewayLink
+		linkGateway.Addr = append([]byte(nil), r.gatewayLink.Addr...)
+		routeMessage.Addrs[syscall.RTAX_GATEWAY] = &linkGateway
+	} else if r.gateway.IsValid() && !r.gateway.IsUnspecified() {
 		routeMessage.Flags |= unix.RTF_GATEWAY
 		if r.gateway.Is4() {
 			routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: r.gateway.As4()}
@@ -759,13 +793,7 @@ func (r darwinRoute) exec(rtmType int) error {
 		routeMessage.Addrs[syscall.RTAX_DST] = &route.Inet6Addr{IP: r.destination.Addr().As16()}
 		routeMessage.Addrs[syscall.RTAX_NETMASK] = &route.Inet6Addr{IP: [16]byte(net.CIDRMask(r.destination.Bits(), 128))}
 	}
-	request, err := routeMessage.Marshal()
-	if err != nil {
-		return err
-	}
-	return useSocket(unix.AF_ROUTE, unix.SOCK_RAW, 0, func(socketFd int) error {
-		return common.Error(unix.Write(socketFd, request))
-	})
+	return &routeMessage, nil
 }
 
 func flushDNSCache() {

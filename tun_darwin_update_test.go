@@ -6,9 +6,12 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
+	"syscall"
 	"testing"
 
+	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 )
 
@@ -217,5 +220,84 @@ func TestDarwinRouteChangeSuccessRollbackRestoresPreviousRouteValue(t *testing.T
 	}
 	if !sawRestoreChange {
 		t.Fatal("rollback did not issue RTM_CHANGE with the pre-existing route value")
+	}
+}
+
+// Exercise the actual x/net/route RIB decode -> darwinRoute -> route message encode path with a
+// synthetic RIB entry whose gateway is a link-layer sockaddr. Mocking darwinRouteLookup alone
+// would miss the gateway type loss that made the reverse CHANGE encode IPv6 "::" instead.
+func TestDarwinRouteRIBLinkGatewayRoundTrip(t *testing.T) {
+	destination := netip.MustParsePrefix("198.18.0.0/16")
+	linkGateway := &route.LinkAddr{
+		Index: 9,
+		Name:  "en0",
+		Addr:  []byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+	}
+	original := &route.RouteMessage{
+		Version: unix.RTM_VERSION,
+		Type:    unix.RTM_GET,
+		Flags:   unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_STATIC,
+		Index:   9,
+		Seq:     1,
+		Addrs:   make([]route.Addr, syscall.RTAX_NETMASK+1),
+	}
+	original.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{IP: destination.Addr().As4()}
+	original.Addrs[syscall.RTAX_NETMASK] = &route.Inet4Addr{IP: [4]byte{255, 255, 0, 0}}
+	original.Addrs[syscall.RTAX_GATEWAY] = linkGateway
+	rib, err := original.Marshal()
+	if err != nil {
+		t.Fatalf("marshal synthetic RIB: %v", err)
+	}
+
+	parsed, found, err := lookupDarwinRouteRIB(rib, darwinRoute{destination: destination})
+	if err != nil {
+		t.Fatalf("parse synthetic RIB: %v", err)
+	}
+	if !found {
+		t.Fatal("synthetic RIB route was not found")
+	}
+	if parsed.gateway.IsValid() {
+		t.Fatalf("link-layer gateway became an IP gateway: %v", parsed.gateway)
+	}
+	if parsed.gatewayLink == nil ||
+		parsed.gatewayLink.Index != linkGateway.Index ||
+		parsed.gatewayLink.Name != linkGateway.Name ||
+		!slices.Equal(parsed.gatewayLink.Addr, linkGateway.Addr) {
+		t.Fatalf("lookup lost link-layer gateway: got %+v, want %+v", parsed.gatewayLink, linkGateway)
+	}
+	message, err := parsed.routeMessage(unix.RTM_CHANGE)
+	if err != nil {
+		t.Fatalf("build restore CHANGE: %v", err)
+	}
+	if message.Type != unix.RTM_CHANGE || message.Flags != original.Flags {
+		t.Fatalf("restore message type/flags = %d/%#x, want %d/%#x",
+			message.Type, message.Flags, unix.RTM_CHANGE, original.Flags)
+	}
+	restoreGateway, ok := message.Addrs[syscall.RTAX_GATEWAY].(*route.LinkAddr)
+	if !ok {
+		t.Fatalf("restore CHANGE encoded gateway as %T, want *route.LinkAddr", message.Addrs[syscall.RTAX_GATEWAY])
+	}
+	if restoreGateway.Index != linkGateway.Index ||
+		restoreGateway.Name != linkGateway.Name ||
+		!slices.Equal(restoreGateway.Addr, linkGateway.Addr) {
+		t.Fatalf("restore CHANGE changed link-layer gateway: got %+v, want %+v", restoreGateway, linkGateway)
+	}
+	encoded, err := message.Marshal()
+	if err != nil {
+		t.Fatalf("marshal restore CHANGE: %v", err)
+	}
+	roundTripMessages, err := route.ParseRIB(route.RIBTypeRoute, encoded)
+	if err != nil {
+		t.Fatalf("reparse restore CHANGE: %v", err)
+	}
+	if len(roundTripMessages) != 1 {
+		t.Fatalf("reparsed restore message count = %d, want 1", len(roundTripMessages))
+	}
+	roundTripMessage := roundTripMessages[0].(*route.RouteMessage)
+	roundTripGateway, ok := roundTripMessage.Addrs[syscall.RTAX_GATEWAY].(*route.LinkAddr)
+	if !ok || roundTripGateway.Index != linkGateway.Index ||
+		roundTripGateway.Name != linkGateway.Name ||
+		!slices.Equal(roundTripGateway.Addr, linkGateway.Addr) {
+		t.Fatalf("wire round trip changed gateway: %+v", roundTripMessage.Addrs[syscall.RTAX_GATEWAY])
 	}
 }

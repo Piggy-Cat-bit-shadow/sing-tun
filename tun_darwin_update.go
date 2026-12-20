@@ -32,6 +32,12 @@ func lookupDarwinRoute(entry darwinRoute) (darwinRoute, bool, error) {
 	if err != nil {
 		return darwinRoute{}, false, E.Cause(err, "fetch routing table")
 	}
+	return lookupDarwinRouteRIB(ribMessage, entry)
+}
+
+// lookupDarwinRouteRIB is the parse/convert half of lookupDarwinRoute, kept separate so a
+// synthetic RIB can exercise the actual x/net/route decoding and re-encoding seam without a Mac.
+func lookupDarwinRouteRIB(ribMessage []byte, entry darwinRoute) (darwinRoute, bool, error) {
 	routeMessages, err := route.ParseRIB(route.RIBTypeRoute, ribMessage)
 	if err != nil {
 		return darwinRoute{}, false, E.Cause(err, "parse routing table")
@@ -47,6 +53,7 @@ func lookupDarwinRoute(entry darwinRoute) (darwinRoute, bool, error) {
 			continue
 		}
 		gateway := netip.Addr{}
+		var gatewayLink *route.LinkAddr
 		interfaceIndex := routeMessage.Index
 		switch gatewayAddress := routeMessage.Addrs[unix.RTAX_GATEWAY].(type) {
 		case *route.Inet4Addr:
@@ -54,6 +61,7 @@ func lookupDarwinRoute(entry darwinRoute) (darwinRoute, bool, error) {
 		case *route.Inet6Addr:
 			gateway = netip.AddrFrom16(gatewayAddress.IP)
 		case *route.LinkAddr:
+			gatewayLink = gatewayAddress
 			if interfaceIndex == 0 {
 				interfaceIndex = gatewayAddress.Index
 			}
@@ -65,10 +73,12 @@ func lookupDarwinRoute(entry darwinRoute) (darwinRoute, bool, error) {
 			continue
 		}
 		candidates = append(candidates, darwinRoute{
-			destination:    destination,
-			gateway:        gateway,
-			interfaceIndex: interfaceIndex,
-			scoped:         scoped,
+			destination:     destination,
+			gateway:         gateway,
+			interfaceIndex:  interfaceIndex,
+			scoped:          scoped,
+			gatewayLink:     gatewayLink,
+			originalMessage: routeMessage,
 		})
 	}
 	if len(candidates) == 0 {

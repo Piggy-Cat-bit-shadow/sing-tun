@@ -598,3 +598,65 @@ func TestLinuxClosedNativeTunCannotCleanANewOwnersObjects(t *testing.T) {
 		t.Fatalf("stale UpdateOptions returned %v, want os.ErrClosed", err)
 	}
 }
+
+// The kernel drops the TUN's on-link (gateway-less) policy route when the last IPv4 address is
+// removed. Rollback restores the old address, but not that route automatically; the owner tag is
+// the evidence that this missing policy route belongs to this TUN and must be put back.
+func TestLinuxRollbackRestoresOwnedOnlinkPolicyRoute(t *testing.T) {
+	ownershipTestRequireRootTUN(t)
+	pid := os.Getpid()
+	name := fmt.Sprintf("owl%d", pid%100000)
+	previous := ownershipTestOptions(name, 31000+pid%500, 19000, false)
+	previous.Inet4Gateway = netip.IPv4Unspecified()
+	previous.Inet4Address = []netip.Prefix{netip.MustParsePrefix("10.55.0.1/30")}
+	previous.Inet4RouteAddress = []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	tun, err := New(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := tun.(*NativeTun)
+	t.Cleanup(func() {
+		_ = native.Close()
+		_ = exec.Command("ip", "link", "del", name).Run()
+		ownershipTestUnsetOwner(native.owner)
+	})
+	if err = native.start(); err != nil {
+		t.Fatal(err)
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := func() []linuxRoute {
+		routes, listErr := installedOwnedRoutes(link.Attrs().Index, previous.IPRoute2TableIndex, native.owner)
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		return routes
+	}
+	before := owned()
+	if len(before) != 1 || before[0].gateway.IsValid() {
+		t.Fatalf("expected one owned gateway-less policy route, got %+v", before)
+	}
+	next := previous
+	next.Inet4Address = []netip.Prefix{netip.MustParsePrefix("10.55.1.1/30")}
+	baseAdd := linuxAddrAdd
+	t.Cleanup(func() { linuxAddrAdd = baseAdd })
+	injected := errors.New("injected onlink rollback address failure")
+	linuxAddrAdd = func(link netlink.Link, address *netlink.Addr) error {
+		if prefixFromNetlinkAddress(address) == next.Inet4Address[0] {
+			return injected
+		}
+		return baseAdd(link, address)
+	}
+	if err = native.UpdateOptions(next); !errors.Is(err, injected) {
+		t.Fatalf("expected injected address failure, got %v", err)
+	}
+	addresses, err := linuxInstalledAddresses(link)
+	if err != nil || !slices.Contains(addresses, previous.Inet4Address[0]) {
+		t.Fatalf("expected old address restored, got %+v, %v", addresses, err)
+	}
+	if after := owned(); !slices.Equal(before, after) {
+		t.Fatalf("old address restored, but rollback lost the owned on-link policy route: before=%+v after=%+v", before, after)
+	}
+}
