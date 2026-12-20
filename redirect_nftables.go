@@ -202,7 +202,7 @@ func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
 			Constant:  true,
 			KeyType:   nftables.TypeInetProto,
 		}
-		err = nft.AddSet(ipProto, []nftables.SetElement{
+		err = nftablesAddSet(nft, ipProto, []nftables.SetElement{
 			{Key: []byte{unix.IPPROTO_UDP}},
 			{Key: []byte{unix.IPPROTO_ICMP}},
 			{Key: []byte{unix.IPPROTO_ICMPV6}},
@@ -244,7 +244,7 @@ func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
 					KeyType:      nftables.TypeIFName,
 					KeyByteOrder: binaryutil.NativeEndian,
 				}
-				err = nft.AddSet(excludeInterface, common.Map(r.tunOptions.ExcludeInterface, func(it string) nftables.SetElement {
+				err = nftablesAddSet(nft, excludeInterface, common.Map(r.tunOptions.ExcludeInterface, func(it string) nftables.SetElement {
 					return nftables.SetElement{Key: nftablesIfname(it)}
 				}))
 				if err != nil {
@@ -613,7 +613,7 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 			nftables.SetElement{Key: []byte{unix.IPPROTO_ICMPV6}},
 		)
 	}
-	err := nft.AddSet(preMatchProtocols, preMatchProtocolElements)
+	err := nftablesAddSet(nft, preMatchProtocols, preMatchProtocolElements)
 	if err != nil {
 		return E.Cause(err, "add pre-match protocol set")
 	}

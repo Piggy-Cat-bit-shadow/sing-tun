@@ -144,13 +144,13 @@ func nftablesCreateIPConst(
 	}
 	setElements := common.Map(addressList, func(addr netip.Addr) nftables.SetElement { return nftables.SetElement{Key: addr.AsSlice()} })
 	if id == 0 {
-		err := nft.AddSet(mySet, setElements)
+		err := nftablesAddSet(nft, mySet, setElements)
 		if err != nil {
 			return nil, err
 		}
 		return mySet, nil
 	} else {
-		err := nft.AddSet(mySet, nil)
+		err := nftablesAddSet(nft, mySet, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +227,7 @@ func nftablesCreateIPSet(
 		mySet.Constant = true
 	}
 	if id == 0 {
-		err := nft.AddSet(mySet, setElements)
+		err := nftablesAddSet(nft, mySet, setElements)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +235,7 @@ func nftablesCreateIPSet(
 	} else if update {
 		nft.FlushSet(mySet)
 	} else {
-		err := nft.AddSet(mySet, nil)
+		err := nftablesAddSet(nft, mySet, nil)
 		if err != nil {
 			return nil, err
 		}

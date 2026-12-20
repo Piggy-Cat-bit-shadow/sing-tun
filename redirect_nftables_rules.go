@@ -133,7 +133,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 				Constant:  true,
 				KeyType:   nftables.TypeInetProto,
 			}
-			err := nft.AddSet(ipProto, []nftables.SetElement{
+			err := nftablesAddSet(nft, ipProto, []nftables.SetElement{
 				{Key: []byte{unix.IPPROTO_UDP}},
 				{Key: []byte{unix.IPPROTO_ICMP}},
 				{Key: []byte{unix.IPPROTO_ICMPV6}},
@@ -277,7 +277,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					KeyType:      nftables.TypeIFName,
 					KeyByteOrder: binaryutil.NativeEndian,
 				}
-				err := nft.AddSet(includeInterface, common.Map(r.tunOptions.IncludeInterface, func(it string) nftables.SetElement {
+				err := nftablesAddSet(nft, includeInterface, common.Map(r.tunOptions.IncludeInterface, func(it string) nftables.SetElement {
 					return nftables.SetElement{
 						Key: nftablesIfname(it),
 					}
@@ -331,7 +331,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					KeyType:      nftables.TypeIFName,
 					KeyByteOrder: binaryutil.NativeEndian,
 				}
-				err := nft.AddSet(excludeInterface, common.Map(r.tunOptions.ExcludeInterface, func(it string) nftables.SetElement {
+				err := nftablesAddSet(nft, excludeInterface, common.Map(r.tunOptions.ExcludeInterface, func(it string) nftables.SetElement {
 					return nftables.SetElement{
 						Key: nftablesIfname(it),
 					}
@@ -398,7 +398,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					Constant:  true,
 					KeyType:   nftables.TypeEtherAddr,
 				}
-				err := nft.AddSet(includeMACSet, common.Map(r.tunOptions.IncludeMACAddress, func(it net.HardwareAddr) nftables.SetElement {
+				err := nftablesAddSet(nft, includeMACSet, common.Map(r.tunOptions.IncludeMACAddress, func(it net.HardwareAddr) nftables.SetElement {
 					return nftables.SetElement{
 						Key: []byte(it),
 					}
@@ -462,7 +462,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					Constant:  true,
 					KeyType:   nftables.TypeEtherAddr,
 				}
-				err := nft.AddSet(excludeMACSet, common.Map(r.tunOptions.ExcludeMACAddress, func(it net.HardwareAddr) nftables.SetElement {
+				err := nftablesAddSet(nft, excludeMACSet, common.Map(r.tunOptions.ExcludeMACAddress, func(it net.HardwareAddr) nftables.SetElement {
 					return nftables.SetElement{
 						Key: []byte(it),
 					}
@@ -527,7 +527,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					Interval:  true,
 					KeyType:   nftables.TypeUID,
 				}
-				err := nft.AddSet(includeUID, common.FlatMap(r.tunOptions.IncludeUID, func(it ranges.Range[uint32]) []nftables.SetElement {
+				err := nftablesAddSet(nft, includeUID, common.FlatMap(r.tunOptions.IncludeUID, func(it ranges.Range[uint32]) []nftables.SetElement {
 					return []nftables.SetElement{
 						{
 							Key: binaryutil.NativeEndian.PutUint32(it.Start),
@@ -588,7 +588,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 					Interval:  true,
 					KeyType:   nftables.TypeUID,
 				}
-				err := nft.AddSet(excludeUID, common.FlatMap(r.tunOptions.ExcludeUID, func(it ranges.Range[uint32]) []nftables.SetElement {
+				err := nftablesAddSet(nft, excludeUID, common.FlatMap(r.tunOptions.ExcludeUID, func(it ranges.Range[uint32]) []nftables.SetElement {
 					return []nftables.SetElement{
 						{
 							Key: binaryutil.NativeEndian.PutUint32(it.Start),
@@ -688,7 +688,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 			KeyType:      nftables.TypeFIBAddr,
 			KeyByteOrder: binaryutil.NativeEndian,
 		}
-		err = nft.AddSet(addressTypes, []nftables.SetElement{
+		err = nftablesAddSet(nft, addressTypes, []nftables.SetElement{
 			{Key: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
 			{Key: binaryutil.NativeEndian.PutUint32(unix.RTN_BROADCAST)},
 			{Key: binaryutil.NativeEndian.PutUint32(unix.RTN_MULTICAST)},
@@ -1186,7 +1186,7 @@ func (r *autoRedirect) nftablesCreateDNSHijackRulesForFamily(
 			Constant:  true,
 			KeyType:   nftables.TypeInetProto,
 		}
-		err = nft.AddSet(ipProto, []nftables.SetElement{
+		err = nftablesAddSet(nft, ipProto, []nftables.SetElement{
 			{Key: []byte{unix.IPPROTO_TCP}},
 			{Key: []byte{unix.IPPROTO_UDP}},
 		})
