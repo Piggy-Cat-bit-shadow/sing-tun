@@ -35,7 +35,9 @@ python scripts/maintenance-census.py --selftest
 | `stack_go_memory.go:112` | 读池归还：`goReadSlots.sleep()` | 引擎窗口结算调用（`settleReadWindowIfDue`）；arena 模式 park 区域，非 arena 模式归还缓冲 |
 | `stack_go_memory.go:147` | 读池销毁：`goReadSlots.release()` | 引擎退出（`exit`）或读池换尺寸（`configure`）时调用；解除映射并清零计数 |
 | `stack_gvisor_tcp_conn.go:319` | gVisor TCP 连接的超时 `AfterFunc` | 由连接持有；连接关闭或重新 arm 时先 `Stop`；回调只关闭取消通道，不持锁 |
-| `stack_system_nat.go:49` | `TCPNat` 的流清扫 `NewTicker` | `loopCheckTimeout` 的 goroutine；`defer ticker.Stop()`，`ctx` 取消即退出 |
+| `stack_system.go:444` | 监听重试的单次 `NewTimer(1s)` | `waitSystemListenRetry` 持有；`defer timer.Stop()`，计时到或栈 `ctx` 取消立即返回 |
+| `stack_system.go:812` | accept 恢复退避的单次 `NewTimer(acceptRecoveryDelay)` | `recoverListener` 持有；计时到或 `ctx` 取消时停止并返回，`Close` 使恢复循环不再重试 |
+| `stack_system_nat.go:71` | `TCPNat` 的流清扫 `NewTicker` | `loopCheckTimeout` 的 goroutine；`defer ticker.Stop()`，`ctx` 取消或 `TCPNat.Close` 关闭 `stop` 即退出；`Close` 等待 `done` |
 | `tun_packetflow.go:347` | packet flow 的退避 `NewTimer` | 单次等待：`stopSignal` 或到时；`defer timer.Stop()` |
 | `udp_nat_cleanup.go:158` | UDP NAT 清理的 `NewTimer(1h)` | `cleanup` goroutine 持有；`stopUDPNatCleanupTimer` 停止并重置，`defer timer.Stop()`，随栈关闭退出 |
 
