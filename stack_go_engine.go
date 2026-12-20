@@ -1104,6 +1104,17 @@ func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, pars
 			}
 		}
 	}
+	if parsed.hasFlow && parsed.isPureTCPSyn() && len(e.stack.engines) > 1 {
+		// A pure SYN whose flow already has an owner engine belongs to that engine. Every
+		// other segment of a flow is routed to the owner through the directory; a SYN that
+		// created a second connection here would replace the directory entry of the live one
+		// (and a later ACK for the old sequence space would reset the new connection and
+		// remove the entry). Only a SYN without an owner is accepted on this engine.
+		if owner := e.stack.directory.lookup(parsed.flowKey()); owner != nil && owner.engine != e {
+			owner.engine.inject(packet, meta)
+			return
+		}
+	}
 	establishedTCP := parsed.protocol == uint8(header.TCPProtocolNumber) && parsed.hasFlow && !parsed.isPureTCPSyn()
 	if establishedTCP {
 		conn := e.lookupTCP(parsed.flowKey())
