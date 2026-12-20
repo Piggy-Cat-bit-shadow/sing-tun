@@ -34,6 +34,10 @@ type OutboundQueue struct {
 	closed           atomic.Bool
 	readerWake       goSignal
 	closeSignal      chan struct{}
+	// loopDone is closed when the queue's loop goroutine returns (immediately for a queue
+	// created on a closed device, which never starts one). It is the happens-before edge
+	// for what the loop released while exiting.
+	loopDone chan struct{}
 }
 
 func (t *MemoryTun) NewOutboundQueue(handler func(packets []*buf.Buffer)) *OutboundQueue {
@@ -45,8 +49,20 @@ func (t *MemoryTun) NewOutboundQueue(handler func(packets []*buf.Buffer)) *Outbo
 		data:        newGoPacketRing(2 * t.batchSize),
 		readerWake:  make(goSignal, 1),
 		closeSignal: make(chan struct{}),
+		loopDone:    make(chan struct{}),
 	}
 	t.queuesAccess.Lock()
+	if t.closed.Load() {
+		// A queue created for a device that is already closed can never carry a frame:
+		// enqueue refuses on the device bit. Return it in its closed state instead of
+		// registering a worker that nothing can ever wake - the registry is device-wide
+		// and the caller has no reason to keep (and close) a queue for a dead device.
+		t.queuesAccess.Unlock()
+		queue.closed.Store(true)
+		close(queue.closeSignal)
+		close(queue.loopDone)
+		return queue
+	}
 	t.queues[queue] = struct{}{}
 	t.queuesAccess.Unlock()
 	go queue.loopHandle()
@@ -192,12 +208,30 @@ func (q *OutboundQueue) Close() error {
 }
 
 func (q *OutboundQueue) loopHandle() {
+	defer close(q.loopDone)
 	packets := make([]*buf.Buffer, q.tun.batchSize)
 	for {
 		count := q.drain(packets)
 		if count > 0 {
+			if hook := outboundQueueDrainHook.Load(); hook != nil {
+				(*hook)()
+			}
 			visible := q.exposeDeviceHeader(packets[:count])
 			if len(visible) > 0 {
+				// drain popped the batch and returned its byte reservation while holding
+				// access. Close may have run between that unlock and here: it clears the
+				// rings (now empty) and returns, and without this re-check the worker then
+				// hands the already-dequeued batch to the handler AFTER Close returned.
+				// Re-check under the same lock Close uses: a batch whose check loses to
+				// Close is released by the loop and never dispatched.
+				q.access.Lock()
+				closed := q.closed.Load()
+				q.access.Unlock()
+				if closed {
+					buf.ReleaseMulti(visible)
+					clear(packets[:count])
+					return
+				}
 				q.handler(visible)
 			}
 			clear(packets[:count])
@@ -210,6 +244,11 @@ func (q *OutboundQueue) loopHandle() {
 		}
 	}
 }
+
+// outboundQueueDrainHook, when set, runs on a queue's loop goroutine after it has drained
+// a batch and before it decides to dispatch it. Tests use it to place Close in the
+// drain -> dispatch window deterministically.
+var outboundQueueDrainHook atomic.Pointer[func()]
 
 // exposeDeviceHeader moves the device header that was written at enqueue time into the frame's
 // window, at the last moment before the hand-off.
