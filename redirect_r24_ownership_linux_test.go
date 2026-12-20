@@ -73,6 +73,32 @@ func TestR24RedirectClosePreservesForeignRouteInRedirectTable(t *testing.T) {
 	}
 }
 
+// TPROXY owns one IPv6 local route in its own randomly chosen table. Teardown used to flush the
+// whole table; a colliding foreign route has to survive just like one in the main redirect table.
+func TestR24RedirectClosePreservesForeignRouteInTProxyTable(t *testing.T) {
+	requireNetnsTest(t)
+	const tunName = "r24own-tproxy"
+	netnsTestTun(t, tunName)
+	redirect := netnsTestRedirect(t, netnsTestOptions(tunName), true, nil)
+	if redirect.tproxyRouteTableIndex == 0 {
+		t.Fatal("precondition: iptables IPv6 TPROXY table was not installed")
+	}
+	table := strconv.Itoa(redirect.tproxyRouteTableIndex)
+	netnsTestRun(t, "ip", "-6", "route", "add", "blackhole", "2001:db8:dead::/48", "table", table)
+	t.Cleanup(func() {
+		_ = netnsTestRunErr("ip", "-6", "route", "del", "blackhole", "2001:db8:dead::/48", "table", table)
+	})
+	if before := netnsTestRun(t, "ip", "-6", "route", "show", "table", table); !strings.Contains(before, "blackhole 2001:db8:dead::/48") {
+		t.Fatalf("precondition: foreign IPv6 route is missing:\n%s", before)
+	}
+	if err := redirect.Close(); err != nil {
+		t.Fatalf("close redirect: %v", err)
+	}
+	if after := netnsTestRun(t, "ip", "-6", "route", "show", "table", table); !strings.Contains(after, "blackhole 2001:db8:dead::/48") {
+		t.Errorf("redirect Close flushed a foreign IPv6 route from its TPROXY table %s:\n%s", table, after)
+	}
+}
+
 // A second redirect with the same table name cannot bind the NFQUEUE already owned by the first.
 // Its failed Start is allowed to release only what it created. The old unconditional Close path
 // deleted the first instance's nftables table even though this instance never installed a rule.

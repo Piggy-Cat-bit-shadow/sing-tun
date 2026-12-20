@@ -180,7 +180,15 @@ func (r *autoRedirect) cleanupRedirectRoutesLocked() {
 		_ = netlink.RuleDel(rule)
 	}
 	if r.tproxyRouteTableIndex != 0 {
-		flushRouteTable(r.tproxyRouteTableIndex)
+		if loopbackLink, loopbackErr := netlink.LinkByName("lo"); loopbackErr == nil {
+			_ = netlink.RouteDel(&netlink.Route{
+				LinkIndex: loopbackLink.Attrs().Index,
+				Dst:       defaultDestination(unix.AF_INET6),
+				Table:     r.tproxyRouteTableIndex,
+				Type:      unix.RTN_LOCAL,
+				Scope:     netlink.SCOPE_HOST,
+			})
+		}
 		_ = netlink.RuleDel(r.tproxyRouteRule())
 	}
 	r.redirectRouteTableIndex = 0
