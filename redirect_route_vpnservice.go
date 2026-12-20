@@ -1,3 +1,5 @@
+//go:build linux
+
 package tun
 
 import (
@@ -134,26 +136,6 @@ func androidVPNServiceRuleEquals(left *netlink.Rule, right *netlink.Rule) bool {
 func (r *autoRedirect) setupAndroidVPNServiceRules() error {
 	r.androidVPNServiceRuleAccess.Lock()
 	defer r.androidVPNServiceRuleAccess.Unlock()
-	priority := r.androidVPNServiceRulePriority()
-	inputMark := r.tunOptions.AutoRedirectInputMark
-	outputMark := r.tunOptions.AutoRedirectOutputMark
-	resetMark := r.tunOptions.AutoRedirectResetMark
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		staleRules, err := netlink.RuleList(family)
-		if err != nil {
-			continue
-		}
-		for _, staleRule := range staleRules {
-			if staleRule.Priority != priority && staleRule.Priority != priority+1 {
-				continue
-			}
-			if staleRule.Mark != inputMark && staleRule.Mark != outputMark && staleRule.Mark != resetMark {
-				continue
-			}
-			staleRule.MarkSet = true
-			_ = netlink.RuleDel(&staleRule)
-		}
-	}
 	rules, err := r.discoverAndroidVPNServiceRules()
 	if err != nil {
 		return err
@@ -161,7 +143,12 @@ func (r *autoRedirect) setupAndroidVPNServiceRules() error {
 	r.androidVPNServiceRulesActive = true
 	for _, rule := range rules {
 		err = netlink.RuleAdd(rule)
-		if err != nil && !E.IsMulti(err, unix.EEXIST, os.ErrExist) {
+		if err != nil {
+			if E.IsMulti(err, unix.EEXIST, os.ErrExist) {
+				// Another owner's identical rule is already present. Leave it in place, but
+				// do not record it as installed by this instance.
+				continue
+			}
 			return E.Cause(err, "add rule ", rule)
 		}
 		r.androidVPNServiceRules = append(r.androidVPNServiceRules, rule)
@@ -193,6 +180,11 @@ func (r *autoRedirect) updateAndroidVPNServiceRules() error {
 		if slices.ContainsFunc(rules, func(it *netlink.Rule) bool {
 			return androidVPNServiceRuleEquals(it, installedRule)
 		}) {
+			if slices.ContainsFunc(currentRules, func(it netlink.Rule) bool {
+				return androidVPNServiceRuleEquals(&it, installedRule)
+			}) {
+				installedRules = append(installedRules, installedRule)
+			}
 			continue
 		}
 		deleteErr := netlink.RuleDel(installedRule)
@@ -202,14 +194,23 @@ func (r *autoRedirect) updateAndroidVPNServiceRules() error {
 		}
 	}
 	for _, rule := range rules {
+		if slices.ContainsFunc(installedRules, func(it *netlink.Rule) bool {
+			return androidVPNServiceRuleEquals(it, rule)
+		}) {
+			continue
+		}
 		if slices.ContainsFunc(currentRules, func(it netlink.Rule) bool {
 			return androidVPNServiceRuleEquals(&it, rule)
 		}) {
-			installedRules = append(installedRules, rule)
+			// A matching rule exists, but this instance did not add it in this generation.
+			// Do not claim it for later deletion.
 			continue
 		}
 		addErr := netlink.RuleAdd(rule)
-		if addErr != nil && !E.IsMulti(addErr, unix.EEXIST, os.ErrExist) {
+		if addErr != nil {
+			if E.IsMulti(addErr, unix.EEXIST, os.ErrExist) {
+				continue
+			}
 			errorList = append(errorList, E.Cause(addErr, "add rule ", rule))
 			continue
 		}

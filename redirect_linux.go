@@ -52,6 +52,8 @@ type autoRedirect struct {
 	bypassRouteActive            bool
 	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
+	bypassInstalledRules         []*netlink.Rule
+	bypassInstalledRoutes        []netlink.Route
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
 	enableIPv6                   bool
@@ -60,11 +62,13 @@ type autoRedirect struct {
 	useNFTables                  bool
 	nftablesAccess               sync.Mutex
 	nftablesActive               bool
+	nftablesSetupStarted         bool
 	androidVPNService            bool
 	nfqueueHandler               *nfqueueHandler
 	preroutingReject             bool
 	fibAddrType                  bool
 	iptablesAccess               sync.Mutex
+	iptablesSetupStarted         bool
 	iptablesLocalChains          []iptablesLocalChain
 	redirectRouteTableIndex      int
 	tproxyRouteTableIndex        int
@@ -243,6 +247,7 @@ func (r *autoRedirect) Start() error {
 			r.ownedNetworkMonitor = true
 		}
 		err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			r.nftablesSetupStarted = true
 			r.cleanupNFTables()
 			setupErr := r.setupNFTables(addresses)
 			if setupErr != nil {
@@ -263,6 +268,7 @@ func (r *autoRedirect) Start() error {
 		}
 		return nil
 	}
+	r.iptablesSetupStarted = true
 	r.cleanupIPTables()
 	err = r.setupRedirectRoutes(addresses)
 	if err != nil {
@@ -569,18 +575,24 @@ func (r *autoRedirect) Close() error {
 		r.redirectServer = nil
 	}
 	if r.useNFTables {
-		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
-			r.cleanupNFTables()
-			r.cleanupRedirectRoutes()
-			return nil
-		})
+		if r.nftablesSetupStarted {
+			_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+				r.cleanupNFTables()
+				r.cleanupRedirectRoutes()
+				return nil
+			})
+			r.nftablesSetupStarted = false
+		}
 		if r.ownedNetworkMonitor {
 			_ = r.networkMonitor.Close()
 			r.ownedNetworkMonitor = false
 		}
 	} else {
 		r.unregisterNetworkCallback()
-		r.cleanupIPTables()
+		if r.iptablesSetupStarted {
+			r.cleanupIPTables()
+			r.iptablesSetupStarted = false
+		}
 		r.cleanupRedirectRoutes()
 		if r.androidVPNService {
 			r.cleanupBypassRoute()
