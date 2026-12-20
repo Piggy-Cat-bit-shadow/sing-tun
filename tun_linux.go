@@ -354,6 +354,9 @@ func (t *NativeTun) Name() (string, error) {
 func (t *NativeTun) Start() error {
 	t.updateAccess.Lock()
 	defer t.updateAccess.Unlock()
+	if t.ownerReleased {
+		return os.ErrClosed
+	}
 	if t.options.FileDescriptor == 0 {
 		if !t.options.EXP_ExternalConfiguration && t.options.NetNs == "" {
 			t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
@@ -468,7 +471,12 @@ func (t *NativeTun) Close() error {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
 	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
-		return common.Close(common.PtrOrNil(t.tunFile))
+		err := common.Close(common.PtrOrNil(t.tunFile))
+		if err == nil {
+			t.started = false
+			t.ownerReleased = true
+		}
+		return err
 	}
 	if t.ownerReleased {
 		return common.Close(common.PtrOrNil(t.tunFile))

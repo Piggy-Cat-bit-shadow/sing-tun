@@ -1340,6 +1340,18 @@ func (s *ForwardStage) sweep(now int64) {
 		}
 	}
 	s.shrinkTable()
+	if s.dispatcher != nil {
+		s.dispatcher.sweepFragments(now)
+	}
+}
+
+func (d *ForwardDispatcher) sweepFragments(now int64) {
+	d.portsAccess.Lock()
+	returnPaths := slices.Collect(maps.Values(d.ports))
+	d.portsAccess.Unlock()
+	for _, returnPath := range returnPaths {
+		returnPath.fragments.sweep(now)
+	}
 }
 
 func isICMPProtocol(protocol uint8) bool {

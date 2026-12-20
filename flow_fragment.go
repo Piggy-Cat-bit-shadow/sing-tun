@@ -80,33 +80,64 @@ type fragmentTable struct {
 	access    sync.Mutex
 	entries   map[fragmentKey]*fragmentEntry
 	lastSweep int64
+	peak      int
+}
+
+// considerShrinkLocked hands back the bucket array of a fragment map that grew for a burst and
+// has since drained. Go maps keep their peak buckets after deletes, so without this a completed
+// fragment burst would pin its high-water allocation for the lifetime of the port.
+func (t *fragmentTable) considerShrinkLocked() {
+	if t.peak <= mapShrinkThreshold || len(t.entries) > t.peak/mapShrinkRatio {
+		return
+	}
+	rebuilt := make(map[fragmentKey]*fragmentEntry, len(t.entries))
+	for key, entry := range t.entries {
+		rebuilt[key] = entry
+	}
+	t.entries = rebuilt
+	t.peak = len(rebuilt)
+}
+
+func (t *fragmentTable) sweepLocked(now int64) {
+	t.lastSweep = now
+	for key, entry := range t.entries {
+		if entry.deadline < now {
+			delete(t.entries, key)
+		}
+	}
+	t.considerShrinkLocked()
+}
+
+// sweep removes expired reassembly state even when the table has not reached its capacity again.
+// Previously expiry below 4096 entries was only checked for the exact key being looked up, so a
+// burst smaller than the capacity could pin every entry until more fragment traffic reached it.
+func (t *fragmentTable) sweep(now int64) {
+	t.access.Lock()
+	t.sweepLocked(now)
+	t.access.Unlock()
 }
 
 func (t *fragmentTable) insert(key fragmentKey, flow *forwardFlow, rule *rewriteRule, received int, now int64) {
 	t.access.Lock()
 	defer t.access.Unlock()
+	if now-t.lastSweep >= int64(fragmentSweepInterval) {
+		t.sweepLocked(now)
+	}
 	if len(t.entries) >= fragmentTableCapacity {
-		if now-t.lastSweep < int64(fragmentSweepInterval) {
-			return
-		}
-		t.lastSweep = now
-		for existingKey, entry := range t.entries {
-			if entry.deadline < now {
-				delete(t.entries, existingKey)
-			}
-		}
-		if len(t.entries) >= fragmentTableCapacity {
-			return
-		}
+		return
 	}
 	entry := &fragmentEntry{flow: flow, rule: rule, deadline: now + int64(fragmentTimeout), total: -1}
 	entry.addInterval(0, received)
 	t.entries[key] = entry
+	if len(t.entries) > t.peak {
+		t.peak = len(t.entries)
+	}
 }
 
 func (t *fragmentTable) remove(key fragmentKey) {
 	t.access.Lock()
 	delete(t.entries, key)
+	t.considerShrinkLocked()
 	t.access.Unlock()
 }
 
@@ -119,6 +150,7 @@ func (t *fragmentTable) lookup(key fragmentKey, info fragmentInfo, now int64) *f
 	}
 	if entry.deadline < now {
 		delete(t.entries, key)
+		t.considerShrinkLocked()
 		return nil
 	}
 	entry.addInterval(info.offset, info.offset+len(info.payload))
@@ -128,12 +160,14 @@ func (t *fragmentTable) lookup(key fragmentKey, info fragmentInfo, now int64) *f
 			// Two terminating fragments disagree about where the datagram ends. Do not keep
 			// extending or completing a mapping whose length is ambiguous.
 			delete(t.entries, key)
+			t.considerShrinkLocked()
 			return nil
 		}
 		entry.total = total
 	}
 	if entry.total >= 0 && entry.contiguousFromZero() >= entry.total {
 		delete(t.entries, key)
+		t.considerShrinkLocked()
 	}
 	return entry
 }
