@@ -139,10 +139,10 @@ func (n *TCPNat) expiredLocked(session *TCPSession, now time.Time) bool {
 func (n *TCPNat) LookupBack(port uint16, flags header.TCPFlags) *TCPSession {
 	n.portAccess.RLock()
 	session := n.portMap[port]
-	n.portAccess.RUnlock()
 	if session != nil {
 		session.observe(flags, true)
 	}
+	n.portAccess.RUnlock()
 	return session
 }
 
@@ -170,16 +170,22 @@ func (s *TCPSession) observe(flags header.TCPFlags, reverse bool) bool {
 
 func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags header.TCPFlags) uint16 {
 	key := tcpNatKey{Source: source, Destination: destination}
+	// addrMap and portMap are two halves of one mapping. The sweeper deletes both and the next
+	// Lookup may then hand the old port to a different flow, so the address lookup and the session
+	// lookup that decides whether the mapping is still valid must be one critical section. Earlier
+	// the fast path released addrAccess before taking portAccess; a sweep and port reuse in that
+	// window let the old flow's packet be rewritten onto the new flow's session.
 	n.addrAccess.RLock()
 	port, loaded := n.addrMap[key]
-	n.addrAccess.RUnlock()
-	if loaded && n.observe(port, flags) {
+	if loaded && n.observeSession(port, flags) {
+		n.addrAccess.RUnlock()
 		return port
 	}
+	n.addrAccess.RUnlock()
 	n.addrAccess.Lock()
 	defer n.addrAccess.Unlock()
 	port, loaded = n.addrMap[key]
-	if loaded && n.observe(port, flags) {
+	if loaded && n.observeSession(port, flags) {
 		return port
 	}
 	n.portAccess.Lock()
@@ -203,11 +209,19 @@ func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags
 	return nextPort
 }
 
-func (n *TCPNat) observe(port uint16, flags header.TCPFlags) bool {
+// observeSession reports whether the session currently stored at port accepts flags. The caller
+// holds addrAccess (read or write) for the whole call. Without it the sweeper could delete the
+// mapping and another Lookup could install a replacement session at this port between the addrMap
+// read that produced port and this lookup, associating the old flow with the new session.
+func (n *TCPNat) observeSession(port uint16, flags header.TCPFlags) bool {
 	n.portAccess.RLock()
 	session := n.portMap[port]
+	var accepted bool
+	if session != nil {
+		accepted = session.observe(flags, false)
+	}
 	n.portAccess.RUnlock()
-	return session != nil && session.observe(flags, false)
+	return accepted
 }
 
 func (n *TCPNat) allocatePortLocked() (uint16, bool) {

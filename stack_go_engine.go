@@ -1405,6 +1405,16 @@ func (e *goEngine) reassemblyAdd(entry *goReassemblyEntry, offset int, fragment 
 		entry.discard()
 		return
 	}
+	if reassemblyOverlaps(entry, offset, end) {
+		// RFC 8200 section 4.5 requires an IPv6 datagram whose fragments overlap to be
+		// discarded in its entirety. For IPv4 the same last-writer-wins ambiguity lets a
+		// later fragment silently rewrite bytes that were already accepted from an earlier
+		// fragment, so drop that assembly too. Merging the ranges after copying the bytes,
+		// as this did before, both violated the IPv6 rule and let an overlapping fragment
+		// decide the datagram while different stacks disagree on which copy wins.
+		entry.discard()
+		return
+	}
 	copy(entry.buffer.Range(entry.headroom+offset, entry.headroom+end), fragment)
 	if !reassemblyMergeRanges(entry, offset, end) {
 		entry.discard()
@@ -1414,6 +1424,19 @@ func (e *goEngine) reassemblyAdd(entry *goReassemblyEntry, offset int, fragment 
 		entry.ranges[0].start == 0 && entry.ranges[0].end == entry.totalLength {
 		e.completeReassembly(entry)
 	}
+}
+
+// reassemblyOverlaps reports whether [start, end) intersects any byte range the entry already
+// holds. Ranges are sorted, disjoint and non-adjacent, and there are at most goReassemblyMaxRanges
+// of them.
+func reassemblyOverlaps(entry *goReassemblyEntry, start int, end int) bool {
+	for index := 0; index < entry.rangeCount; index++ {
+		found := entry.ranges[index]
+		if found.start < end && start < found.end {
+			return true
+		}
+	}
+	return false
 }
 
 func reassemblyMergeRanges(entry *goReassemblyEntry, start int, end int) bool {
