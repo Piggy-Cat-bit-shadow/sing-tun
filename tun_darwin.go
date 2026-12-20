@@ -646,13 +646,25 @@ func (t *NativeTun) updateRoutesFor(options Options, undo *optionUpdateUndo) err
 	t.routes = difference(oldRoutes, removed)
 	for _, entry := range added {
 		err = darwinRouteExec(entry, unix.RTM_ADD)
+		var changedFrom *darwinRoute
 		if errors.Is(err, unix.EEXIST) {
 			// Replace the existing route atomically. The old delete-then-add replacement lost the
 			// existing route when the re-add failed and had no rollback record for it. RTM_CHANGE
 			// leaves the existing route untouched if the kernel rejects the change.
+			if undo != nil {
+				previousRoute, found, lookupErr := darwinRouteLookup(entry)
+				if lookupErr != nil {
+					return E.Cause(lookupErr, "look up route before change: ", entry.destination)
+				}
+				if !found {
+					return E.Cause(unix.EEXIST, "existing route disappeared before change: ", entry.destination)
+				}
+				changedFrom = &previousRoute
+			}
 			err = darwinRouteExec(entry, unix.RTM_CHANGE)
 			if errors.Is(err, unix.ESRCH) {
 				// The existing route disappeared between ADD and CHANGE; add it fresh.
+				changedFrom = nil
 				err = darwinRouteExec(entry, unix.RTM_ADD)
 			}
 		}
@@ -660,14 +672,32 @@ func (t *NativeTun) updateRoutesFor(options Options, undo *optionUpdateUndo) err
 			return E.Cause(err, "add route: ", entry.destination)
 		}
 		if undo != nil {
-			addedEntry := entry
-			undo.push(func() error {
-				restoreErr := darwinRouteExec(addedEntry, unix.RTM_DELETE)
-				if restoreErr != nil && !errors.Is(restoreErr, unix.ESRCH) {
-					return E.Cause(restoreErr, "rollback delete route: ", addedEntry.destination)
-				}
-				return nil
-			})
+			if changedFrom != nil {
+				originalRoute := *changedFrom
+				undo.push(func() error {
+					restoreErr := darwinRouteExec(originalRoute, unix.RTM_CHANGE)
+					if errors.Is(restoreErr, unix.ESRCH) {
+						restoreErr = darwinRouteExec(originalRoute, unix.RTM_ADD)
+						if restoreErr != nil && !errors.Is(restoreErr, unix.EEXIST) {
+							return E.Cause(restoreErr, "rollback add changed route: ", originalRoute.destination)
+						}
+						return nil
+					}
+					if restoreErr != nil {
+						return E.Cause(restoreErr, "rollback change route: ", originalRoute.destination)
+					}
+					return nil
+				})
+			} else {
+				addedEntry := entry
+				undo.push(func() error {
+					restoreErr := darwinRouteExec(addedEntry, unix.RTM_DELETE)
+					if restoreErr != nil && !errors.Is(restoreErr, unix.ESRCH) {
+						return E.Cause(restoreErr, "rollback delete route: ", addedEntry.destination)
+					}
+					return nil
+				})
+			}
 		}
 		t.routes = append(t.routes, entry)
 	}

@@ -524,6 +524,127 @@ func TestLinuxUpdateRollbackRestoresImplicitRoutes(t *testing.T) {
 	}
 }
 
+// Rollback must restore the implicit old route that the address change dropped, while leaving a
+// route another manager installed during the same address window untouched. Restricting the undo
+// by explicit address ownership is what separates those two snapshot-extra/missing directions.
+func TestLinuxUpdateRollbackPreservesConcurrentRouteAndRestoresImplicitRoute(t *testing.T) {
+	previous, next := linuxUpdateOptionsPair()
+	previous.Inet4Gateway = netip.MustParseAddr("10.0.0.2")
+	next.Inet4Gateway = previous.Inet4Gateway
+	routeAddress := []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	previous.Inet4RouteAddress = routeAddress
+	next.Inet4RouteAddress = routeAddress
+
+	fake := newLinuxUpdateFake(t)
+	fake.seed(previous, testLinuxOwner)
+	oldRoutes, err := previous.routes(fake.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := slices.IndexFunc(oldRoutes, func(route linuxRoute) bool {
+		return route.destination.Addr().Is4()
+	})
+	if shared < 0 {
+		t.Fatal("precondition: fixture has no shared IPv4 policy route")
+	}
+	implied := oldRoutes[shared]
+	addedRoute := linuxRoute{
+		destination: next.Inet4Address[0].Masked(),
+		linkIndex:   fake.link.Attrs().Index,
+		table:       linuxMainRouteTable,
+	}
+	foreign := linuxRoute{
+		destination: netip.MustParsePrefix("203.0.113.0/24"),
+		linkIndex:   fake.link.Attrs().Index,
+		table:       linuxMainRouteTable,
+	}
+
+	baseAdd, baseDel := linuxAddrAdd, linuxAddrDel
+	t.Cleanup(func() {
+		linuxAddrAdd, linuxAddrDel = baseAdd, baseDel
+	})
+	linuxAddrDel = func(link netlink.Link, address *netlink.Addr) error {
+		if err := baseDel(link, address); err != nil {
+			return err
+		}
+		fake.access.Lock()
+		defer fake.access.Unlock()
+		switch prefixFromNetlinkAddress(address) {
+		case previous.Inet4Address[0]:
+			fake.routes = slices.DeleteFunc(fake.routes, func(route linuxRoute) bool { return route == implied })
+		case next.Inet4Address[0]:
+			fake.routes = slices.DeleteFunc(fake.routes, func(route linuxRoute) bool { return route == addedRoute })
+		}
+		return nil
+	}
+	linuxAddrAdd = func(link netlink.Link, address *netlink.Addr) error {
+		if err := baseAdd(link, address); err != nil {
+			return err
+		}
+		if prefixFromNetlinkAddress(address) == next.Inet4Address[0] {
+			fake.access.Lock()
+			if !slices.Contains(fake.routes, addedRoute) {
+				fake.routes = append(fake.routes, addedRoute)
+			}
+			if !slices.Contains(fake.routes, foreign) {
+				fake.routes = append(fake.routes, foreign)
+				fake.routeProtocols[foreign] = 99
+			}
+			fake.access.Unlock()
+		}
+		return nil
+	}
+
+	fake.failNext("routeAdd")
+	native := newLinuxUpdateNative(previous)
+	if err = native.UpdateOptions(next); err == nil {
+		t.Fatal("expected injected routeAdd failure")
+	}
+	fake.access.Lock()
+	if !slices.Contains(fake.routes, foreign) {
+		fake.access.Unlock()
+		t.Fatal("rollback deleted a route another manager installed during the address window")
+	}
+	if !slices.Contains(fake.routes, implied) {
+		fake.access.Unlock()
+		t.Fatal("rollback did not restore the old implicit/policy route dropped by the address removal")
+	}
+	if slices.Contains(fake.routes, addedRoute) {
+		fake.access.Unlock()
+		t.Fatal("rollback left the added address's implicit connected route behind")
+	}
+	fake.access.Unlock()
+
+	if err = native.UpdateOptions(next); err != nil {
+		t.Fatalf("same-value retry after rollback: %v", err)
+	}
+	fake.access.Lock()
+	if !slices.Contains(fake.routes, foreign) {
+		fake.access.Unlock()
+		t.Fatal("successful retry deleted the concurrently installed route")
+	}
+	if !slices.Contains(fake.routes, addedRoute) {
+		fake.access.Unlock()
+		t.Fatal("successful retry left the new address's implicit route missing")
+	}
+	fake.access.Unlock()
+
+	if err = native.Close(); err != nil {
+		t.Fatalf("Close after recovered update: %v", err)
+	}
+	fake.access.Lock()
+	defer fake.access.Unlock()
+	if !slices.Contains(fake.routes, foreign) {
+		t.Fatal("Close deleted the route owned by another manager")
+	}
+	if len(fake.routes) != 1 || fake.routes[0] != foreign {
+		t.Fatalf("Close left routes besides the foreign one: %+v", fake.routes)
+	}
+	if len(fake.addresses) != 0 || len(fake.rules) != 0 {
+		t.Fatalf("Close left addresses=%d rules=%d", len(fake.addresses), len(fake.rules))
+	}
+}
+
 func TestLinuxRestoreLinkRoutesRemovesExtraAndRestoresMissing(t *testing.T) {
 	previous, _ := linuxUpdateOptionsPair()
 	fake := newLinuxUpdateFake(t)

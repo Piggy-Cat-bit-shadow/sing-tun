@@ -4,6 +4,7 @@ package tun
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 
@@ -61,9 +62,25 @@ func linuxInstalledAddresses(tunLink netlink.Link) ([]netip.Prefix, error) {
 // updateLinuxAddressesTracked is updateAddresses with an undo closure. Unlike a retry from a
 // stale diff it records only what it actually installed, so a rollback never deletes an address
 // that was already present externally.
+type linuxAddressChanges struct {
+	added   []netip.Prefix
+	removed []netip.Prefix
+}
+
 func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []netip.Prefix) (func() error, error) {
+	undo, _, err := updateLinuxAddressesTrackedChanges(tunLink, previous, addresses)
+	return undo, err
+}
+
+// updateLinuxAddressesTrackedChanges is updateLinuxAddressesTracked plus the addresses whose
+// kernel route side effects belong to this address phase. Route rollback uses that list so it
+// never deletes a route another writer installed concurrently while the update was in flight.
+func updateLinuxAddressesTrackedChanges(tunLink netlink.Link, previous, addresses []netip.Prefix) (func() error, linuxAddressChanges, error) {
 	restoreAddresses := append([]netip.Prefix(nil), previous...)
 	var removed, added []netip.Prefix
+	changes := func() linuxAddressChanges {
+		return linuxAddressChanges{added: added, removed: removed}
+	}
 	undo := func() error {
 		var errs error
 		for _, address := range added {
@@ -94,7 +111,7 @@ func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []net
 			if linuxMissing(err) {
 				continue
 			}
-			return undo, E.Cause(err, "delete address ", address)
+			return undo, changes(), E.Cause(err, "delete address ", address)
 		}
 		removed = append(removed, address)
 	}
@@ -103,7 +120,7 @@ func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []net
 		// Linux can remove secondary IPv4 addresses together with the primary address of a subnet.
 		installed, err := linuxInstalledAddresses(tunLink)
 		if err != nil {
-			return undo, err
+			return undo, changes(), err
 		}
 		currentPrevious = installed
 	}
@@ -113,11 +130,11 @@ func updateLinuxAddressesTracked(tunLink netlink.Link, previous, addresses []net
 			if linuxAlreadyExists(err) {
 				continue
 			}
-			return undo, E.Cause(err, "add address ", address)
+			return undo, changes(), E.Cause(err, "add address ", address)
 		}
 		added = append(added, address)
 	}
-	return undo, nil
+	return undo, changes(), nil
 }
 
 // addLinuxRule is the single-rule half of addRules with an explicit "was it actually added"
@@ -266,12 +283,17 @@ func linuxSnapshotLinkRoutes(tunLink netlink.Link, tables []int) ([]linuxRouteSt
 	return states, nil
 }
 
-// restoreLinuxLinkRoutes makes the link's route state equal to snapshot again after an address
-// mutation failed or was rolled back. Extra implicit routes (connected/local routes the kernel
-// created for an added address) are deleted, and missing routes (connected routes removed with an
-// address, plus policy routes dropped with the last IPv4 address) are explicitly re-added with
-// their original table/protocol/scope/type/link rather than hoping the kernel recreates them.
-func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, tables []int) error {
+// restoreLinuxLinkRoutes restores only the kernel-generated route side effects attributable to
+// the address changes that actually happened in this transaction. The optional changes argument
+// is always supplied by the update path; omitting it preserves the legacy whole-snapshot helper
+// behaviour used by the direct unit test.
+func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, tables []int, scopedChanges ...linuxAddressChanges) error {
+	linkIndex := tunLink.Attrs().Index
+	unrestricted := len(scopedChanges) == 0
+	var changes linuxAddressChanges
+	if !unrestricted {
+		changes = scopedChanges[0]
+	}
 	current, err := linuxSnapshotLinkRoutes(tunLink, tables)
 	if err != nil {
 		return err
@@ -279,6 +301,9 @@ func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, ta
 	var errs error
 	for _, state := range current {
 		if slices.Contains(snapshot, state) {
+			continue
+		}
+		if !unrestricted && !linuxImplicitRouteForAddedAddresses(state, linkIndex, changes.added) {
 			continue
 		}
 		if deleteErr := linuxRouteDel(state.netlinkRoute()); deleteErr != nil && !linuxMissing(deleteErr) {
@@ -293,11 +318,98 @@ func restoreLinuxLinkRoutes(tunLink netlink.Link, snapshot []linuxRouteState, ta
 		if slices.Contains(current, state) {
 			continue
 		}
+		if !unrestricted && !linuxMissingRouteDependsOnRemovedAddresses(state, linkIndex, changes.removed) {
+			continue
+		}
 		if addErr := linuxRouteAdd(state.netlinkRoute()); addErr != nil && !linuxAlreadyExists(addErr) {
 			errs = E.Errors(errs, E.Cause(addErr, "rollback restore implicit route ", state.destination))
 		}
 	}
 	return errs
+}
+
+// linuxImplicitRouteForAddress matches the exact routes the Linux kernel creates for an address:
+// the connected prefix in main, the host/local route in local, and (IPv4) the broadcast route in
+// local. Protocol kernel plus the family-specific table/scope/type, the address as prefsrc, and
+// the changed address prefix distinguish them from TUN-owned policy routes and from routes
+// installed by another manager during the same window.
+func linuxImplicitRouteForAddress(state linuxRouteState, linkIndex int, address netip.Prefix) bool {
+	if state.linkIndex != linkIndex || int(state.protocol) != unix.RTPROT_KERNEL {
+		return false
+	}
+	if state.gateway.IsValid() && !state.gateway.IsUnspecified() {
+		return false
+	}
+	if state.source.IsValid() && state.source.Addr() != address.Addr() {
+		return false
+	}
+	host := netip.PrefixFrom(address.Addr(), address.Addr().BitLen())
+	if state.table == linuxMainRouteTable && state.destination == address.Masked() {
+		if int(state.routeType) != unix.RTN_UNICAST {
+			return false
+		}
+		if address.Addr().Is4() {
+			return int(state.scope) == unix.RT_SCOPE_LINK
+		}
+		return int(state.scope) == unix.RT_SCOPE_UNIVERSE
+	}
+	if state.table == linuxLocalRouteTable && state.destination == host {
+		if int(state.routeType) != unix.RTN_LOCAL {
+			return false
+		}
+		if address.Addr().Is4() {
+			return int(state.scope) == unix.RT_SCOPE_HOST
+		}
+		return int(state.scope) == unix.RT_SCOPE_UNIVERSE
+	}
+	if address.Addr().Is4() && address.Bits() < 31 && state.table == linuxLocalRouteTable {
+		mask := net.CIDRMask(address.Bits(), 32)
+		addressBytes := address.Addr().As4()
+		for index := range addressBytes {
+			addressBytes[index] |= ^mask[index]
+		}
+		broadcast := netip.AddrFrom4(addressBytes)
+		if state.destination == netip.PrefixFrom(broadcast, 32) &&
+			int(state.routeType) == unix.RTN_BROADCAST &&
+			int(state.scope) == unix.RT_SCOPE_LINK {
+			return true
+		}
+	}
+	return false
+}
+
+func linuxImplicitRouteForAddedAddresses(state linuxRouteState, linkIndex int, added []netip.Prefix) bool {
+	for _, address := range added {
+		if linuxImplicitRouteForAddress(state, linkIndex, address) {
+			return true
+		}
+	}
+	return false
+}
+
+// linuxMissingRouteDependsOnRemovedAddresses matches snapshot routes which the address removal
+// could actually have dropped: kernel implicit routes for the removed address, or policy routes
+// whose gateway/source lived in the removed prefix (for example the TUN's default route via the
+// removed subnet's gateway, dropped when the last IPv4 address left the interface).
+func linuxMissingRouteDependsOnRemovedAddresses(state linuxRouteState, linkIndex int, removed []netip.Prefix) bool {
+	for _, address := range removed {
+		if linuxImplicitRouteForAddress(state, linkIndex, address) {
+			return true
+		}
+		masked := address.Masked()
+		if state.linkIndex != linkIndex {
+			continue
+		}
+		if state.gateway.IsValid() && !state.gateway.IsUnspecified() &&
+			(state.gateway == address.Addr() || masked.Contains(state.gateway)) {
+			return true
+		}
+		if state.source.IsValid() && !state.source.Addr().IsUnspecified() &&
+			(state.source.Addr() == address.Addr() || masked.Contains(state.source.Addr())) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyLinuxOptionsUpdate applies one complete old -> next transition transactionally. Every
@@ -368,15 +480,18 @@ func applyLinuxOptionsUpdate(tunLink netlink.Link, previous, next Options, owner
 		return undo.rollback(err)
 	}
 	var addressUndo func() error
+	var addressChanges linuxAddressChanges
 	restoreAddressPhase := func() error {
 		var errs error
 		if addressUndo != nil {
 			errs = E.Errors(errs, addressUndo())
 		}
-		errs = E.Errors(errs, restoreLinuxLinkRoutes(tunLink, routesBeforeAddress, routeStateTables))
+		errs = E.Errors(errs, restoreLinuxLinkRoutes(tunLink, routesBeforeAddress, routeStateTables, addressChanges))
 		return errs
 	}
-	addressUndo, err = updateLinuxAddressesTracked(tunLink, oldAddresses, addresses)
+	var changes linuxAddressChanges
+	addressUndo, changes, err = updateLinuxAddressesTrackedChanges(tunLink, oldAddresses, addresses)
+	addressChanges = changes
 	if err != nil {
 		if restoreErr := restoreAddressPhase(); restoreErr != nil {
 			return undo.rollback(E.Errors(err, restoreErr))

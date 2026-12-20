@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,8 +19,95 @@ var (
 	darwinAddressIoctl    = addressIoctl
 	darwinInterfaceByName = net.InterfaceByName
 	darwinRouteExec       = func(entry darwinRoute, command int) error { return entry.exec(command) }
+	darwinRouteLookup     = lookupDarwinRoute
 	darwinFlushDNSCache   = flushDNSCache
 )
+
+// lookupDarwinRoute reads the existing route that RTM_CHANGE is about to replace. RTM_ADD only
+// reports EEXIST; it does not return the route it collided with, so the old value is needed to
+// register a real inverse (RTM_CHANGE back to the old route) instead of deleting what another
+// writer had installed before this update.
+func lookupDarwinRoute(entry darwinRoute) (darwinRoute, bool, error) {
+	ribMessage, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return darwinRoute{}, false, E.Cause(err, "fetch routing table")
+	}
+	routeMessages, err := route.ParseRIB(route.RIBTypeRoute, ribMessage)
+	if err != nil {
+		return darwinRoute{}, false, E.Cause(err, "parse routing table")
+	}
+	var candidates []darwinRoute
+	for _, rawRouteMessage := range routeMessages {
+		routeMessage, ok := rawRouteMessage.(*route.RouteMessage)
+		if !ok || len(routeMessage.Addrs) <= unix.RTAX_NETMASK {
+			continue
+		}
+		destination, ok := darwinLookupPrefix(routeMessage)
+		if !ok || destination != entry.destination {
+			continue
+		}
+		gateway := netip.Addr{}
+		interfaceIndex := routeMessage.Index
+		switch gatewayAddress := routeMessage.Addrs[unix.RTAX_GATEWAY].(type) {
+		case *route.Inet4Addr:
+			gateway = netip.AddrFrom4(gatewayAddress.IP)
+		case *route.Inet6Addr:
+			gateway = netip.AddrFrom16(gatewayAddress.IP)
+		case *route.LinkAddr:
+			if interfaceIndex == 0 {
+				interfaceIndex = gatewayAddress.Index
+			}
+		default:
+			continue
+		}
+		scoped := routeMessage.Flags&unix.RTF_IFSCOPE != 0
+		if scoped != entry.scoped || (entry.scoped && interfaceIndex != entry.interfaceIndex) {
+			continue
+		}
+		candidates = append(candidates, darwinRoute{
+			destination:    destination,
+			gateway:        gateway,
+			interfaceIndex: interfaceIndex,
+			scoped:         scoped,
+		})
+	}
+	if len(candidates) == 0 {
+		return darwinRoute{}, false, nil
+	}
+	for _, candidate := range candidates {
+		if candidate == entry {
+			return candidate, true, nil
+		}
+	}
+	return candidates[0], true, nil
+}
+
+func darwinLookupPrefix(routeMessage *route.RouteMessage) (netip.Prefix, bool) {
+	switch destination := routeMessage.Addrs[unix.RTAX_DST].(type) {
+	case *route.Inet4Addr:
+		mask, ok := routeMessage.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
+		if !ok {
+			return netip.Prefix{}, false
+		}
+		ones, bits := net.IPMask(mask.IP[:]).Size()
+		if bits != 32 {
+			return netip.Prefix{}, false
+		}
+		return netip.PrefixFrom(netip.AddrFrom4(destination.IP), ones).Masked(), true
+	case *route.Inet6Addr:
+		mask, ok := routeMessage.Addrs[unix.RTAX_NETMASK].(*route.Inet6Addr)
+		if !ok {
+			return netip.Prefix{}, false
+		}
+		ones, bits := net.IPMask(mask.IP[:]).Size()
+		if bits != 128 {
+			return netip.Prefix{}, false
+		}
+		return netip.PrefixFrom(netip.AddrFrom16(destination.IP), ones).Masked(), true
+	default:
+		return netip.Prefix{}, false
+	}
+}
 
 func darwinRemoveAddress(name string, address netip.Prefix) error {
 	if address.Addr().Is4() {
