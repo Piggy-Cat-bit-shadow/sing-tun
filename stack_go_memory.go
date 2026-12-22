@@ -15,6 +15,13 @@ type goSlabStore interface {
 	release(slab *goSlab, discard bool)
 	purge()
 	close()
+	usage() goSlabStoreUsage
+}
+
+type goSlabStoreUsage struct {
+	CachedSlabs   int64
+	ReusableSlabs int64
+	MappedBytes   int64
 }
 
 type goHeapSlabStore struct{}
@@ -34,6 +41,10 @@ func (goHeapSlabStore) purge() {
 }
 
 func (goHeapSlabStore) close() {
+}
+
+func (goHeapSlabStore) usage() goSlabStoreUsage {
+	return goSlabStoreUsage{}
 }
 
 // The read pool's own accounting, for tests and for the metric a deployment would want: how many slots were
@@ -57,6 +68,11 @@ type goReadSlots struct {
 	region       []byte
 	stride       int
 	woken        int
+	// Live logical capacity, updated only at wake/sleep/materialisation boundaries. The
+	// monotonic materialized/released counters above cannot answer "how many are held now"
+	// after an arena slot is parked and re-woken, so the control observation has its own gauge.
+	liveSlots atomic.Int64
+	liveBytes atomic.Int64
 }
 
 func (s *goReadSlots) configure(count int, stride int) {
@@ -80,6 +96,8 @@ func (s *goReadSlots) wake(count int) {
 	}
 	// Waking re-enables slots the sleep parked, so the live-slot gauge has to go back up by exactly that many.
 	goReadSlotHeld.Add(int64(count - s.woken))
+	s.liveSlots.Add(int64(count - s.woken))
+	s.liveBytes.Add(int64(count-s.woken) * int64(s.stride))
 	start := s.woken * s.stride &^ (goPageSize - 1)
 	end := min((count*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionReuse(s.region[start:end])
@@ -98,6 +116,8 @@ func (s *goReadSlots) slot(index int) *buf.Buffer {
 		buffer = buf.With(s.region[index*s.stride : (index+1)*s.stride])
 	} else {
 		buffer = buf.NewSize(s.stride)
+		s.liveSlots.Add(1)
+		s.liveBytes.Add(int64(s.stride))
 	}
 	goReadSlotMaterialized.Add(1)
 	if !goArenaEnabled() {
@@ -121,6 +141,8 @@ func (s *goReadSlots) sleep() {
 			goReadSlotReleased.Add(int64(released))
 			goReadSlotHeld.Add(-int64(released))
 			s.released.Add(int64(released))
+			s.liveSlots.Add(-int64(released))
+			s.liveBytes.Add(-int64(released) * int64(s.stride))
 		}
 		buf.ReleaseMulti(s.buffers)
 		clear(s.buffers)
@@ -134,6 +156,8 @@ func (s *goReadSlots) sleep() {
 	goReadSlotReleased.Add(int64(s.woken))
 	goReadSlotHeld.Add(-int64(s.woken))
 	s.released.Add(int64(s.woken))
+	s.liveSlots.Add(-int64(s.woken))
+	s.liveBytes.Add(-int64(s.woken) * int64(s.stride))
 	end := min((s.woken*s.stride+goPageSize-1)&^(goPageSize-1), len(s.region))
 	goRegionPark(s.region[:end])
 	s.woken = 0
@@ -142,6 +166,22 @@ func (s *goReadSlots) sleep() {
 // snapshot reports this pool's materialisations and releases, for a test that must not read package-wide counters.
 func (s *goReadSlots) snapshot() (materialized int64, released int64) {
 	return s.materialized.Load(), s.released.Load()
+}
+
+type goReadSlotUsage struct {
+	LiveSlots    int64
+	LiveBytes    int64
+	Materialized int64
+	Released     int64
+}
+
+func (s *goReadSlots) usage() goReadSlotUsage {
+	return goReadSlotUsage{
+		LiveSlots:    s.liveSlots.Load(),
+		LiveBytes:    s.liveBytes.Load(),
+		Materialized: s.materialized.Load(),
+		Released:     s.released.Load(),
+	}
 }
 
 func (s *goReadSlots) release() {
@@ -169,4 +209,6 @@ func (s *goReadSlots) release() {
 	s.buffers = nil
 	s.stride = 0
 	s.woken = 0
+	s.liveSlots.Store(0)
+	s.liveBytes.Store(0)
 }

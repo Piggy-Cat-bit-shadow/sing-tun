@@ -340,6 +340,11 @@ func (o *goWindowsIO) releaseReadBuffers() {
 	o.receiveSlots.sleep()
 }
 
+func (o *goWindowsIO) memoryReadBufferUsage() goMemoryReadBufferUsage {
+	usage := o.receiveSlots.usage()
+	return goMemoryReadBufferUsage{SlotsLive: usage.LiveSlots, SlotBytes: usage.LiveBytes}
+}
+
 func (o *goWindowsIO) writePacketBatch(frames []goUDPFrame) error {
 	var writeError error
 	var segments [2][]byte

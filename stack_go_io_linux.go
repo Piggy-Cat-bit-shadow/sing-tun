@@ -377,6 +377,11 @@ func (o *goLinuxIO) releaseReadBuffers() {
 	o.receiveSlots.sleep()
 }
 
+func (o *goLinuxIO) memoryReadBufferUsage() goMemoryReadBufferUsage {
+	usage := o.receiveSlots.usage()
+	return goMemoryReadBufferUsage{SlotsLive: usage.LiveSlots, SlotBytes: usage.LiveBytes}
+}
+
 func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	for {
 		errno := o.transmitFrame(frame, meta)

@@ -55,6 +55,8 @@ type goMemoryIO struct {
 	tun           *MemoryTun
 	timer         *time.Timer
 	handed        []*buf.Buffer
+	handedBuffers atomic.Int64
+	handedBytes   atomic.Int64
 	blocked       map[*OutboundQueue]*goBlockedWriters
 	writableSpare []*OutboundQueue
 	// base is the instant this device's deadline instants are measured from, so a deadline that did
@@ -223,6 +225,12 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		count++
 	}
 	remainEmpty := o.tun.inbound.empty()
+	var handedBytes int64
+	for _, buffer := range o.handed {
+		handedBytes += int64(buffer.Cap())
+	}
+	o.handedBuffers.Store(int64(len(o.handed)))
+	o.handedBytes.Store(handedBytes)
 	if count > 0 || dropped {
 		// Broadcast, not Signal: byte-budget waiters must also see the release.
 		o.tun.inboundWritable.Broadcast()
@@ -241,6 +249,17 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 func (o *goMemoryIO) releaseReadBuffers() {
 	buf.ReleaseMulti(o.handed)
 	o.handed = o.handed[:0]
+	o.handedBuffers.Store(0)
+	o.handedBytes.Store(0)
+}
+
+// memoryReadBufferUsage reports the buffers popped from the device queue and still handed to
+// the engine. It is logical allocation capacity; physical pages are not observable here.
+func (o *goMemoryIO) memoryReadBufferUsage() goMemoryReadBufferUsage {
+	return goMemoryReadBufferUsage{
+		HandedReadBuffers: o.handedBuffers.Load(),
+		HandedReadBytes:   o.handedBytes.Load(),
+	}
 }
 
 type goOutboundClass uint8

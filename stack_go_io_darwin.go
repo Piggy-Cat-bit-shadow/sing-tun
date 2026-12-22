@@ -400,6 +400,11 @@ func (o *goDarwinIO) releaseReadBuffers() {
 	o.receiveSlots.sleep()
 }
 
+func (o *goDarwinIO) memoryReadBufferUsage() goMemoryReadBufferUsage {
+	usage := o.receiveSlots.usage()
+	return goMemoryReadBufferUsage{SlotsLive: usage.LiveSlots, SlotBytes: usage.LiveBytes}
+}
+
 func receiveMessageBatch(fd int, headers []rawfile.MsgHdrX) (int, unix.Errno) {
 	//nolint:staticcheck
 	n, _, errno := unix.RawSyscall6(unix.SYS_RECVMSG_X, uintptr(fd), uintptr(unsafe.Pointer(&headers[0])), uintptr(len(headers)), unix.MSG_DONTWAIT, 0, 0)

@@ -402,29 +402,23 @@ func configure(tunFd int, multiPendingPackets bool, mtu int) error {
 	// 512 KB), whereas reaching UTUN_OPT_MAX_PENDING_PACKETS pauses the interface until the
 	// socket is read (if_utun.c utun_start / utun_ctl_rcvd). SO_RCVBUF is clamped to
 	// kern.ipc.maxsockbuf by sbreserve.
-	receiveBuffer := raiseReceiveBuffer(tunFd)
-	pending := receiveBuffer / 8 * 7 / (mtu + PacketOffset)
-	pending = max(min(pending, utunMaxPendingPackets), 1)
 	const UTUN_OPT_MAX_PENDING_PACKETS = 16
-	err = unix.SetsockoptInt(tunFd, 2, UTUN_OPT_MAX_PENDING_PACKETS, pending)
-	if err != nil {
-		return os.NewSyscallError("SetsockoptInt UTUN_OPT_MAX_PENDING_PACKETS", err)
+	ops := handedOverBufferOps{
+		getReceiveBuffer: func() (int, error) {
+			return unix.GetsockoptInt(tunFd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+		},
+		setReceiveBuffer: func(size int) error {
+			return unix.SetsockoptInt(tunFd, unix.SOL_SOCKET, unix.SO_RCVBUF, size)
+		},
+		setMaxPending: func(pending int) error {
+			err := unix.SetsockoptInt(tunFd, 2, UTUN_OPT_MAX_PENDING_PACKETS, pending)
+			if err != nil {
+				return os.NewSyscallError("SetsockoptInt UTUN_OPT_MAX_PENDING_PACKETS", err)
+			}
+			return nil
+		},
 	}
-	return nil
-}
-
-func raiseReceiveBuffer(tunFd int) int {
-	for size := utunReceiveBufferTarget; size >= utunReceiveBufferMinimum; size /= 2 {
-		err := unix.SetsockoptInt(tunFd, unix.SOL_SOCKET, unix.SO_RCVBUF, size)
-		if err == nil {
-			break
-		}
-	}
-	current, err := unix.GetsockoptInt(tunFd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-	if err != nil || current <= 0 {
-		return utunReceiveBufferDefault
-	}
-	return current
+	return configureHandedOverBuffer(ops, mtu, utunReceiveBufferTarget, utunReceiveBufferMinimum, utunReceiveBufferDefault, utunMaxPendingPackets)
 }
 
 func (t *NativeTun) rawFileDescriptor() int {

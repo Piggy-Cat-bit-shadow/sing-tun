@@ -97,6 +97,7 @@ const (
 	goMessageListenClose
 	goMessageInject
 	goMessageJudged
+	goMessageMemoryControl
 )
 
 const goInjectQueueLimit = 512
@@ -174,6 +175,7 @@ type goEngine struct {
 	injectCount          atomic.Int32
 	injectMessage        goMessage
 	judgedMessage        goMessage
+	memoryMessage        goMessage
 	droppedInjectFrames  goDropCounter
 	droppedHairpinFrames goDropCounter
 	engineState          atomic.Uint32
@@ -221,6 +223,7 @@ type goEngine struct {
 	readWindowNextStart     int64
 	readWindowSettlePending bool
 	readBatchLimit          int
+	memoryReadBatchLimit    atomic.Int32
 	parkedNanos             int64
 	loadWindowStart         int64
 	ackCoalescing           bool
@@ -308,6 +311,7 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 	engine.resetMessage.kind = goMessageStackReset
 	engine.injectMessage.kind = goMessageInject
 	engine.judgedMessage.kind = goMessageJudged
+	engine.memoryMessage.kind = goMessageMemoryControl
 	engine.packetReadOptions.Store(new(N.ReadWaitOptions))
 	engine.delayedAckTickNode.expire = func(now int64) { engine.drainAckList(now, false) }
 	engine.reassemblyTickNode.expire = engine.expireReassemblyTick
@@ -319,7 +323,7 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 		engine.readRetryDue = true
 	}
 	engine.readReleaseNode.expire = engine.expireReadRelease
-	engine.readBatchLimit = goReadBatch
+	engine.setReadBatchLimit(goReadBatch)
 	engine.reapTickNode.expire = func(int64) {
 		if goDyingReapWake != nil {
 			goDyingReapWake()
@@ -511,8 +515,11 @@ func (e *goEngine) shrinkFlowTable() {
 	defer directory.access.Unlock()
 	if due {
 		rebuilt := directory.rebuildFlowsLocked()
-		if rebuilt != nil && len(stack.engines) == 1 {
-			stack.engines[0].flows = rebuilt
+		if rebuilt != nil {
+			if len(stack.engines) == 1 {
+				stack.engines[0].flows = rebuilt
+			}
+			stack.flowMapRebuilds.Add(1)
 		}
 	}
 	if privateDue {
@@ -522,6 +529,7 @@ func (e *goEngine) shrinkFlowTable() {
 		}
 		e.flows = rebuilt
 		e.flowsHighWater = len(rebuilt)
+		stack.flowMapRebuilds.Add(1)
 	}
 }
 
@@ -737,15 +745,22 @@ func (e *goEngine) settleReadWindowIfDue() {
 	// capacity must not be torn down and re-created once per window: that is churn, and it is the over-reclaim this
 	// whole change has to avoid as much as the retention it fixes.
 	target := goReadPoolTarget(frames)
+	if control := e.stack.memoryControl; control != nil {
+		_, ceiling, freeze := control.currentGate()
+		target = min(target, ceiling)
+		if freeze && target > e.readBatchLimit {
+			target = e.readBatchLimit
+		}
+	}
 	switch {
 	case frames == 0 || target < e.readBatchLimit:
 		// Giving slots back: either nothing arrived, or the traffic needs less than the pool holds.
 		e.releaseReadBuffers()
-		e.readBatchLimit = target
+		e.setReadBatchLimit(target)
 	case target > e.readBatchLimit:
 		// Growing: the read path's configure() sizes the slots, so raising the limit is enough and the pool that is
 		// already warm is not thrown away to build a bigger one.
-		e.readBatchLimit = target
+		e.setReadBatchLimit(target)
 	}
 	// The timer follows the TRAFFIC, not the (possibly pressure-zeroed) demand: a window that carried frames means
 	// the device is still in use and the next window has to be measured too, whatever the last release did.
@@ -757,6 +772,11 @@ func (e *goEngine) settleReadWindowIfDue() {
 		// the settlement produced, not the ones it is about to replace.
 		(*hook)(goReadWindowSettlement{engine: e, frames: demand, target: e.readBatchLimit})
 	}
+}
+
+func (e *goEngine) setReadBatchLimit(limit int) {
+	e.readBatchLimit = limit
+	e.memoryReadBatchLimit.Store(int32(limit))
 }
 
 func (e *goEngine) releaseReadBuffers() {
@@ -875,6 +895,8 @@ func (e *goEngine) handleMessage(message *goMessage) {
 		// The judgement ran on its own goroutine. Applying it here keeps all stage access on the
 		// engine goroutine.
 		e.dispatchStage.ResumeJudged(e.processResumed)
+	case goMessageMemoryControl:
+		e.handleMemoryControlMessage()
 	}
 }
 

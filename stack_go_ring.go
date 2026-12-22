@@ -64,6 +64,23 @@ func (p *goSlabPool) shareBytes() uint64 {
 	return uint64(max(share, goSlabShareMin/goSlabSize)) * goSlabSize
 }
 
+type goSlabPoolUsage struct {
+	LiveSlabs     int64
+	CachedSlabs   int64
+	ReusableSlabs int64
+	MappedBytes   int64
+}
+
+func (p *goSlabPool) usage() goSlabPoolUsage {
+	store := p.store.usage()
+	return goSlabPoolUsage{
+		LiveSlabs:     int64(p.inUse.Load()),
+		CachedSlabs:   store.CachedSlabs,
+		ReusableSlabs: store.ReusableSlabs,
+		MappedBytes:   store.MappedBytes,
+	}
+}
+
 type goSlabHolder struct {
 	held atomic.Int32
 }

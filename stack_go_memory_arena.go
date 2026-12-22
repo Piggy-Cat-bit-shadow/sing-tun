@@ -216,3 +216,16 @@ func (s *goArenaSlabStore) close() {
 	s.access.Unlock()
 	s.purge()
 }
+
+// usage reports allocation-state counters, not resident pages. MappedBytes is the virtual size
+// of the mapped chunks (including parked reusable slabs and fresh unused slabs).
+func (s *goArenaSlabStore) usage() goSlabStoreUsage {
+	s.access.Lock()
+	defer s.access.Unlock()
+	usage := goSlabStoreUsage{MappedBytes: int64(len(s.chunks)) * goSlabChunkSize}
+	for _, chunk := range s.chunks {
+		usage.CachedSlabs += int64(chunk.cached)
+		usage.ReusableSlabs += int64(chunk.reusable)
+	}
+	return usage
+}

@@ -60,6 +60,10 @@ type Go struct {
 	// the others must not report the same failure again. See TunFailureHandler.
 	tunFailureHandler TunFailureHandler
 	tunFailureOnce    sync.Once
+	// memoryControl is the optional, versioned owner-side control surface. Its zero risk is
+	// additive: ordinary stacks that never publish a directive execute the same paths as before.
+	memoryControl   *goMemoryControl
+	flowMapRebuilds atomic.Uint64
 }
 
 func NewGo(options StackOptions) (*Go, error) {
@@ -93,6 +97,7 @@ func NewGo(options StackOptions) (*Go, error) {
 			InterfaceFinder: options.InterfaceFinder,
 		},
 		memoryPressure: options.MemoryPressure,
+		memoryControl:  newGoMemoryControl(),
 		directory: goFlowDirectory{
 			flows:      make(map[flowKey]*GoConn),
 			udpSockets: make(map[netip.AddrPort]*GoUDPConn),
@@ -326,14 +331,27 @@ func (s *Go) Start() error {
 		s.directory.udpFlows = make(map[udpNatSessionKey]*GoPacketConn)
 	}
 	s.engines = make([]*goEngine, len(queues))
+	if len(queues) != 1 {
+		s.memoryControl.failPending(TUNMemoryTrimReasonUnsupportedStack)
+	}
+	_, memoryCeiling, memoryFrozen := s.memoryControl.currentGate()
 	for index, queue := range queues {
 		s.engines[index] = newGoEngine(s, queue, len(queues))
+		// A directive may be published before Start. Apply its initial read-pool ceiling here;
+		// ordinary stacks have ceiling goReadBatch and reach the same value as before.
+		if memoryCeiling < s.engines[index].readBatchLimit || memoryFrozen {
+			limit := min(memoryCeiling, s.engines[index].readBatchLimit)
+			s.engines[index].setReadBatchLimit(limit)
+		}
 		if udpNats != nil {
 			s.engines[index].udpNat = udpNats[index%int(natCount)]
 		}
 	}
 	for _, engine := range s.engines {
 		go engine.run()
+	}
+	for _, engine := range s.engines {
+		engine.postMemoryControl()
 	}
 	s.started = true
 	return nil
@@ -612,6 +630,9 @@ func (s *Go) Close() error {
 		s.access.Unlock()
 		return nil
 	}
+	// A request that is still merely pending must never become runnable after Close wins. A
+	// request already claimed by an engine keeps running to its terminal actual receipt.
+	s.memoryControl.failPending(TUNMemoryTrimReasonStackClosed)
 	// Snapshot under the lock Start publishes under, and not before: the CAS above is the decision
 	// that Start can no longer publish, so what is read here is final. Reading the fields again after
 	// the unlock is what raced with a late Start, and reading a half-built engine slice is what
