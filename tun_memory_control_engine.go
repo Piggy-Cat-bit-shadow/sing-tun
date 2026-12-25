@@ -188,6 +188,12 @@ func (e *goEngine) handleMemoryControlMessage() {
 	limitBefore := e.readBatchLimit
 	e.releaseReadBuffers()
 	e.setReadBatchLimit(goReadBatchFloor)
+	// A trim returns the pool to the floor; the frames that sized the pool before it are not
+	// demand after it. Sealing the read window here stops the next settlement from restoring the
+	// pre-trim limit (and the next burst from re-materialising slots) with no new traffic. The
+	// first frame read after the trim opens a fresh window and is the only demand allowed to
+	// grow the pool again.
+	e.resetReadWindowDemand()
 	flowRebuilt, highBefore, highAfter, flowsAfter := e.shrinkMemoryFlowMap()
 	after := e.memoryCapacityUsage()
 

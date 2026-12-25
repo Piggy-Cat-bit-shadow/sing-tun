@@ -784,6 +784,21 @@ func (e *goEngine) settleReadWindowIfDue() {
 	}
 }
 
+// resetReadWindowDemand ends the current read window without settling it. It is used by an
+// explicit trim after releaseReadBuffers has already returned the pool: the window's frames (and
+// a pending settlement for them) were demand for the capacity the trim just released, so
+// re-applying them would raise the limit and let the next read burst rematerialise the slots
+// without any new traffic. The first frame read afterwards opens a fresh window and grows the
+// pool only from post-trim evidence. A ceiling/freeze gate still applies to that new window.
+func (e *goEngine) resetReadWindowDemand() {
+	e.readWindowStart = 0
+	e.readWindowFrames = 0
+	e.readWindowNextStart = 0
+	e.readWindowNextFrames = 0
+	e.readWindowSettlePending = false
+	e.idleSince = -1
+}
+
 func (e *goEngine) setReadBatchLimit(limit int) {
 	e.readBatchLimit = limit
 	e.memoryReadBatchLimit.Store(int32(limit))
