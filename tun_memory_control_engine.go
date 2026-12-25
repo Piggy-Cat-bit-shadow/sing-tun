@@ -15,7 +15,8 @@ var _ TUNMemoryControl = (*Go)(nil)
 // the single supported engine. A stale Version/TrimActionID is rejected without changing policy.
 func (s *Go) ApplyTUNMemoryDirective(directive TUNMemoryDirective) error {
 	s.access.Lock()
-	if s.closed.Load() || (s.started && len(s.engines) != 1) || s.memoryControl == nil {
+	if s.closed.Load() || s.memoryControl == nil ||
+		(s.started && (len(s.engines) != 1 || s.engines[0].engineState.Load() == goEngineExited)) {
 		s.access.Unlock()
 		return ErrTUNMemoryControlUnsupported
 	}
@@ -24,11 +25,18 @@ func (s *Go) ApplyTUNMemoryDirective(directive TUNMemoryDirective) error {
 	if err == nil && len(s.engines) == 1 {
 		engine = s.engines[0]
 	}
+	if err == nil && engine != nil && engine.engineState.Load() == goEngineExited {
+		// The only engine exited between the running check above and this publication (exit()
+		// does not take s.access). It will never drain the control message, so terminate the
+		// just-accepted action here instead of leaving its receipt absent forever. If the exit
+		// publishes itself after this check, its own exit()-time failPending covers it.
+		s.memoryControl.failPending(TUNMemoryTrimReasonEngineExited)
+	}
 	s.access.Unlock()
 	if err != nil {
 		return err
 	}
-	if engine != nil {
+	if engine != nil && engine.engineState.Load() != goEngineExited {
 		engine.postMemoryControl()
 	}
 	return nil
@@ -77,8 +85,9 @@ func (s *Go) TUNMemorySnapshot() TUNMemorySnapshot {
 }
 
 // TUNMemoryTrimResult returns the terminal result for an action id, if the engine already
-// produced one. Missing means pending or never accepted; callers must not infer success from
-// absence. Repeated reads return the same immutable receipt.
+// produced one. Missing means pending, never accepted, or (for a long-finished action) older than
+// the retained receipt history of goMemoryReceiptHistory entries; callers must not infer success
+// from absence. Repeated reads of a retained receipt return the same immutable receipt.
 func (s *Go) TUNMemoryTrimResult(actionID uint64) (TUNMemoryTrimReceipt, bool) {
 	if s.memoryControl == nil || actionID == 0 {
 		return TUNMemoryTrimReceipt{}, false

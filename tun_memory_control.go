@@ -19,6 +19,7 @@ const (
 	TUNMemoryTrimReasonNoIdleCapacity    = "no-idle-capacity"
 	TUNMemoryTrimReasonPermissionRevoked = "permission-revoked"
 	TUNMemoryTrimReasonStackClosed       = "stack-closed"
+	TUNMemoryTrimReasonEngineExited      = "engine-exited"
 	TUNMemoryTrimReasonUnsupportedStack  = "unsupported-stack-shape"
 )
 
@@ -111,7 +112,14 @@ type goMemoryControlState struct {
 	activeActionID  uint64
 	activeVersion   uint64
 	results         map[uint64]TUNMemoryTrimReceipt
+	resultOrder     []uint64
 }
+
+// goMemoryReceiptHistory bounds the terminal receipts retained for lookup. The owner of a TUN
+// waits on exactly the action it just published, and an abandoned wait keeps that action
+// exclusive until its receipt is observed, so a small trailing window is sufficient: without a
+// bound every trim would leave one more receipt in the long-lived control state forever.
+const goMemoryReceiptHistory = 64
 
 type goMemoryControl struct {
 	mu    sync.Mutex
@@ -138,6 +146,18 @@ func normalizeTUNReadBatchCeiling(ceiling int) int {
 	return ceiling
 }
 
+func (c *goMemoryControl) recordLocked(receipt TUNMemoryTrimReceipt) {
+	if _, exists := c.state.results[receipt.ActionID]; exists {
+		return
+	}
+	c.state.results[receipt.ActionID] = receipt
+	c.state.resultOrder = append(c.state.resultOrder, receipt.ActionID)
+	for len(c.state.resultOrder) > goMemoryReceiptHistory {
+		delete(c.state.results, c.state.resultOrder[0])
+		c.state.resultOrder = c.state.resultOrder[1:]
+	}
+}
+
 func (c *goMemoryControl) apply(directive TUNMemoryDirective) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -149,12 +169,12 @@ func (c *goMemoryControl) apply(directive TUNMemoryDirective) error {
 	}
 	// A pending request has not begun side effects and is invalidated by this newer version.
 	if c.state.pendingActionID != 0 {
-		c.state.results[c.state.pendingActionID] = TUNMemoryTrimReceipt{
+		c.recordLocked(TUNMemoryTrimReceipt{
 			ActionID:         c.state.pendingActionID,
 			DirectiveVersion: c.state.pendingVersion,
 			Executed:         false,
 			Reason:           TUNMemoryTrimReasonPermissionRevoked,
-		}
+		})
 		c.state.pendingActionID = 0
 		c.state.pendingVersion = 0
 	}
@@ -167,6 +187,17 @@ func (c *goMemoryControl) apply(directive TUNMemoryDirective) error {
 		c.state.pendingVersion = directive.Version
 	}
 	return nil
+}
+
+// resetGate withdraws a directive that was published before Start on a stack whose queue count
+// turns out to be unsupported by this single-engine control. The version history stays (so the
+// caller's monotonic sequence is unchanged), but the ceiling/freeze must not remain applied to
+// every engine after the supported surface refuses all later publications.
+func (c *goMemoryControl) resetGate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state.ceiling = goReadBatch
+	c.state.freeze = false
 }
 
 func (c *goMemoryControl) currentGate() (version uint64, ceiling int, freeze bool) {
@@ -198,21 +229,19 @@ func (c *goMemoryControl) finishTrim(receipt TUNMemoryTrimReceipt) {
 		c.state.activeActionID = 0
 		c.state.activeVersion = 0
 	}
-	if _, exists := c.state.results[receipt.ActionID]; !exists {
-		c.state.results[receipt.ActionID] = receipt
-	}
+	c.recordLocked(receipt)
 }
 
 func (c *goMemoryControl) failPending(reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state.pendingActionID != 0 {
-		c.state.results[c.state.pendingActionID] = TUNMemoryTrimReceipt{
+		c.recordLocked(TUNMemoryTrimReceipt{
 			ActionID:         c.state.pendingActionID,
 			DirectiveVersion: c.state.pendingVersion,
 			Executed:         false,
 			Reason:           reason,
-		}
+		})
 		c.state.pendingActionID = 0
 		c.state.pendingVersion = 0
 	}

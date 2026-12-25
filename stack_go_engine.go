@@ -464,6 +464,16 @@ func (e *goEngine) exit() {
 	e.packetSlots.release()
 	e.gsoSlots.release()
 	e.engineState.Store(goEngineExited)
+	if control := e.stack.memoryControl; control != nil {
+		// No engine is left to claim a trim that was accepted before this exit. Publish its
+		// terminal not-executed receipt so an owner waiter cannot stay blocked on a receipt
+		// that will never come. An orderly Close already withdrew pending as stack-closed.
+		reason := TUNMemoryTrimReasonEngineExited
+		if e.stack.closed.Load() {
+			reason = TUNMemoryTrimReasonStackClosed
+		}
+		control.failPending(reason)
+	}
 	e.releaseControlQueue()
 	e.releaseInjected()
 	e.slabPool.close()

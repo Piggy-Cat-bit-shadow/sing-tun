@@ -197,6 +197,7 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	o.tun.inboundAccess.Lock()
 	count := 0
 	dropped := false
+	var handedBytes int64
 	for count < len(frames) && !o.tun.inbound.empty() {
 		entry := o.tun.inbound.popEntry()
 		buffer := entry.packet
@@ -221,14 +222,11 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 			options.PostReturn(buffer)
 		}
 		o.handed = append(o.handed, buffer)
+		handedBytes += int64(buffer.Cap())
 		frames[count] = goFrame{buffer: buffer, meta: ForwardFrameMeta{user: user}}
 		count++
 	}
 	remainEmpty := o.tun.inbound.empty()
-	var handedBytes int64
-	for _, buffer := range o.handed {
-		handedBytes += int64(buffer.Cap())
-	}
 	o.handedBuffers.Store(int64(len(o.handed)))
 	o.handedBytes.Store(handedBytes)
 	if count > 0 || dropped {

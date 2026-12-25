@@ -333,6 +333,7 @@ func (s *Go) Start() error {
 	s.engines = make([]*goEngine, len(queues))
 	if len(queues) != 1 {
 		s.memoryControl.failPending(TUNMemoryTrimReasonUnsupportedStack)
+		s.memoryControl.resetGate()
 	}
 	_, memoryCeiling, memoryFrozen := s.memoryControl.currentGate()
 	for index, queue := range queues {
