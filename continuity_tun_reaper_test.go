@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"net/netip"
 	"testing"
@@ -223,6 +224,15 @@ func TestGoDyingReapKeepsLiveFlowData(t *testing.T) {
 
 	// Release the blocker: the dying flow must be reclaimed, the live one must not.
 	dying.readAccess.Unlock()
+	// A valid RST after already-received bytes makes the surviving payload
+	// drainable; the reader consumes that tail once its read lock is released.
+	tail := make([]byte, 512)
+	if n, err := dying.Read(tail); err != nil || n != len(tail) {
+		t.Fatalf("draining the RST flow tail: n=%d err=%v", n, err)
+	}
+	if want := continuityPayload(512, 43001); !bytes.Equal(tail, want) {
+		t.Fatal("draining the RST flow returned corrupted tail bytes")
+	}
 	if !waitGoConnReleased(dying, 3*time.Second) {
 		t.Fatal("the dying flow was not reclaimed after its blocker cleared")
 	}
