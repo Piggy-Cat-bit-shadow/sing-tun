@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"bytes"
 	"fmt"
 	"runtime/metrics"
 	"sync/atomic"
@@ -78,8 +79,19 @@ func TestGoDyingReapBlockedCost(t *testing.T) {
 
 			// Clearing the blocker must reclaim every blocked flow promptly, and then the
 			// list is empty: no more wakes.
-			for _, conn := range conns {
+			for index, conn := range conns {
 				conn.readAccess.Unlock()
+				// The RST flow retains its already-received tail as drainable
+				// data. Consume that tail after clearing the read-lock blocker;
+				// only then is the connection eligible for reclaim.
+				tail := make([]byte, 512)
+				n, err := conn.Read(tail)
+				if err != nil || n != len(tail) {
+					t.Fatalf("blocked flow %d tail: n=%d err=%v", index, n, err)
+				}
+				if !bytes.Equal(tail, continuityPayload(512, uint32(44000+index))) {
+					t.Fatalf("blocked flow %d tail bytes differ", index)
+				}
 			}
 			for index, conn := range conns {
 				if !waitGoConnReleased(conn, 4*time.Second) {

@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -351,6 +352,15 @@ func TestGoConnTeardownNeedsAWake(t *testing.T) {
 	// The engine must now drive teardown to completion on its own: the reaper retry is scheduled on
 	// the wheel from the iteration that found the connection blocked, so the connection is reclaimed
 	// shortly after the writer releases writeAccess. Nothing is injected.
+	// The bytes received before the retransmit death remain drainable; the
+	// application consumes its queued tail while the writer is still parked.
+	tail := make([]byte, 8192)
+	if n, readErr := conn.Read(tail); readErr != nil || n != len(tail) {
+		t.Fatalf("draining pre-teardown tail: n=%d err=%v", n, readErr)
+	}
+	if !bytes.Equal(tail, continuityPayload(8192, 7)) {
+		t.Fatal("pre-teardown tail bytes differ")
+	}
 	start := time.Now()
 	if !waitGoConnReleased(conn, 2*time.Second) {
 		t.Fatalf("connection was not reclaimed %v after it died with the engine idle: the pending "+

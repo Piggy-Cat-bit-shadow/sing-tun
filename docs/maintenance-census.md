@@ -31,7 +31,7 @@ python scripts/maintenance-census.py --selftest
 | `monitor_darwin_loop.go:213` | Darwin 路由 socket 读错误后的重连退避 `NewTimer` | 单次等待：`done` 关闭（Close）时立即取消，`defer timer.Stop()`；重连失败按 1s 翻倍至 30s 退避；Close join 循环后不留下计时器 |
 | `monitor_linux.go:268` | 网络变化轮询的 `NewTimer(minDuration)` | `loopUpdate` 内的退避等待；函数返回时 `defer timer.Stop()`，`timerC` 只在需要时启用 |
 | `monitor_shared.go:104` | 网络变化合并的 `AfterFunc(1s)` | 由 `networkUpdateMonitor` 持有；`Close` 时 `Stop()` 并置 nil（见同文件 `checkUpdateTimer` 的清理分支） |
-| `stack_go_conn.go:750` | 优雅关闭的 linger `NewTimer` | 单次等待：`finAckedSignal`、`closeSignal` 或计时到；`defer timer.Stop()` |
+| `stack_go_conn.go:751` | 优雅关闭的 linger `NewTimer` | 单次等待：`finAckedSignal`、`closeSignal` 或计时到；`defer timer.Stop()` |
 | `stack_go_io_memory.go:28` | 内存设备的 deadline 计时器创建 | 每个设备一个，`goWaitTimerStop` 在设备关闭时停止；`armWaitDeadline` 只改发布的时刻，不每次新建 |
 | `stack_go_memory.go:132` | 读池归还：`goReadSlots.sleep()` | 引擎窗口结算调用（`settleReadWindowIfDue`）；arena 模式 park 区域，非 arena 模式归还缓冲 |
 | `stack_go_memory.go:187` | 读池销毁：`goReadSlots.release()` | 引擎退出（`exit`）或读池换尺寸（`configure`）时调用；解除映射并清零计数 |
