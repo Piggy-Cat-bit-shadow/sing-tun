@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -627,8 +628,18 @@ func (c *GoConn) readable() bool {
 func (c *GoConn) receiveResult() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.err != nil && !(c.drainable && c.finReceived) {
-		return c.err
+	if c.err != nil {
+		// A timeout/keepalive failure must stay visible even after FIN: an
+		// EOF here means an orderly peer close and some protocol observers
+		// keep waiting for teardown. Drainable FIN only suppresses a
+		// non-timeout error while the queued tail can still be read.
+		var netErr net.Error
+		if errors.As(c.err, &netErr) && netErr.Timeout() {
+			return c.err
+		}
+		if !(c.drainable && c.finReceived) {
+			return c.err
+		}
 	}
 	if c.userClosed {
 		return net.ErrClosed
