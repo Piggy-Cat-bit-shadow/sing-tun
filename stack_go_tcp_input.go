@@ -1382,7 +1382,13 @@ func (e *goEngine) detachConn(conn *GoConn, err error, class uint8) {
 		conn.err = err
 	}
 	err = conn.err
-	conn.drainable = class != goDeathAbortLinger && !conn.userClosed && (conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load())
+	// A spliced flow has no application reader. Its receive queue is owned by
+	// the splice path, whose Detach clears the owner callback before closing
+	// the socket. Marking unread bytes drainable here would strand the GoConn
+	// and its slabs forever (the reaper would keep resetting dyingSince).
+	spliced := conn.splice != nil || conn.spliced || conn.splicePending != nil
+	conn.drainable = class != goDeathAbortLinger && !conn.userClosed && !spliced &&
+		(conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load())
 	conn.dead = true
 	established := conn.phase == goPhaseEstablished
 	conn.access.Unlock()
