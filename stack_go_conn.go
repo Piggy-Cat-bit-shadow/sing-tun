@@ -536,6 +536,9 @@ func (c *GoConn) waitReadBufferLocked() (*buf.Buffer, error) {
 		}
 		result := c.receiveResult()
 		if result != nil {
+			if c.receiveAvailable.Load() > consumed {
+				continue
+			}
 			return nil, result
 		}
 		// Wait readable, then allocate.
@@ -602,6 +605,9 @@ func (c *GoConn) readLocked(p []byte) (int, error) {
 		}
 		result := c.receiveResult()
 		if result != nil {
+			if c.receiveAvailable.Load() > consumed {
+				continue
+			}
 			return 0, result
 		}
 		c.receiveTarget.buffer = nil
