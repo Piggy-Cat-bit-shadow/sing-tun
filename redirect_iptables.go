@@ -580,6 +580,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "MARK", "--set-xmark", outputPacketMark)
 	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
 	include := preroutingMarkChain.branch("include")
+	include.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
 	r.iptablesAddExcludeRules(include, iptablesHookPrerouting, iptablesKindRoute, dnsHijack)
 	r.iptablesAddMarkRules(include)
 	preroutingMarkChain.absorb(include)
@@ -692,6 +693,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 			outputTProxy.add("-m", "connmark", "--mark", tproxyConnMark, "-m", "conntrack", "--ctdir", "ORIGINAL",
 				"-j", "MARK", "--set-xmark", tproxyPacketMark)
 			outputTProxy.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "RETURN")
+			outputTProxy.add("-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 			r.iptablesAddExcludeRules(outputTProxy, iptablesHookOutput, iptablesKindNAT, dnsHijack)
 			outputTProxy.add("-j", "MARK", "--set-xmark", tproxyPacketMark)
 			outputTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
@@ -702,12 +704,14 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		}
 		preroutingTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-tproxy")
 		preroutingTProxy.add(slices.Concat([]string{"-m", "mark", "--mark", tproxyPacketMark}, tproxyAction)...)
+		preroutingTProxy.add("-i", "lo", "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		preroutingTProxy.add(slices.Concat([]string{
 			"-m", "connmark", "--mark", tproxyConnMark,
 			"-m", "conntrack", "--ctdir", "ORIGINAL",
 		}, tproxyAction)...)
+		preroutingTProxy.add("-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 		r.iptablesAddExcludeRules(preroutingTProxy, iptablesHookPrerouting, iptablesKindNAT, dnsHijack)
 		preroutingTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
 		preroutingTProxy.add(tproxyAction...)
