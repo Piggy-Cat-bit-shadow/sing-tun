@@ -2,6 +2,7 @@ package tun
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/netip"
 	"testing"
@@ -84,8 +85,10 @@ func TestM01FinDrainDeliversReceivedTailBeforeEOF(t *testing.T) {
 // A reset arriving after the peer's FIN must not override the bytes already
 // received before it. The flow becomes drainable because FIN was seen; Read
 // must skip the stored reset error while that tail remains, deliver it, and
-// then surface EOF rather than losing data to the error short-circuit.
-func TestM01FinTailSurvivesTrailingResetAndSurfacesEOF(t *testing.T) {
+// then surface the terminal reset error rather than losing data to the error
+// short-circuit or hiding the reset behind EOF forever. A genuine graceful FIN
+// (no stored error) still yields clean EOF after its tail, as the test above pins.
+func TestM01FinTailSurvivesTrailingResetAndSurfacesError(t *testing.T) {
 	peer := newReaperPeer(t)
 	conn := peer.establishOn(t, 43101)
 	client := netip.AddrPortFrom(netip.MustParseAddr("172.19.0.2"), 43101)
@@ -133,10 +136,57 @@ func TestM01FinTailSurvivesTrailingResetAndSurfacesEOF(t *testing.T) {
 		t.Fatal("tail after FIN+reset was corrupted")
 	}
 	n, err = conn.Read(tail)
-	if n != 0 || err != io.EOF {
-		t.Fatalf("Read after FIN+reset tail: n=%d err=%v, want 0,io.EOF", n, err)
+	if n != 0 || !errors.Is(err, errGoReset) {
+		t.Fatalf("Read after FIN+reset tail: n=%d err=%v, want 0,errGoReset", n, err)
 	}
 	if !waitGoConnReleased(conn, 3*time.Second) {
 		t.Fatal("FIN+reset flow was not reclaimed after draining its tail")
+	}
+}
+
+// A peer that resets after its FIN with no queued tail must also surface the
+// stored terminal error on the next Read. This is the route half-close
+// observer's shape: it has already read EOF for the upload direction, so the
+// reset is only visible if a later Read stops reporting EOF.
+func TestM01FinThenResetWithoutTailSurfacesError(t *testing.T) {
+	peer := newReaperPeer(t)
+	conn := peer.establishOn(t, 43102)
+	client := netip.AddrPortFrom(netip.MustParseAddr("172.19.0.2"), 43102)
+	server := netip.MustParseAddrPort(continuityServer)
+	peer.writePacket(t, continuityTCPPacket(t, client, server, 1001, conn.sendISN+1,
+		header.TCPFlagAck|header.TCPFlagFin, 65535, nil))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn.access.Lock()
+		finReceived := conn.finReceived
+		conn.access.Unlock()
+		if finReceived && conn.receiveNextAck.Load() == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("peer FIN was not accepted: finReceived=%v receiveNextAck=%d", finReceived, conn.receiveNextAck.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	peer.writePacket(t, continuityTCPPacket(t, client, server, 1002,
+		conn.sendISN+1, header.TCPFlagRst|header.TCPFlagAck, 0, nil))
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		conn.access.Lock()
+		dead := conn.dead
+		conn.access.Unlock()
+		if dead {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("trailing reset did not detach the flow")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := conn.Read(make([]byte, 16)); !errors.Is(err, errGoReset) {
+		t.Fatalf("Read after FIN then reset: err=%v, want errGoReset", err)
+	}
+	if !waitGoConnReleased(conn, 3*time.Second) {
+		t.Fatal("FIN then reset flow was not reclaimed")
 	}
 }

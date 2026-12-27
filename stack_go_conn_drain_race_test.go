@@ -3,7 +3,6 @@ package tun
 import (
 	"bytes"
 	"errors"
-	"io"
 	"math"
 	"sync"
 	"testing"
@@ -49,7 +48,6 @@ type goConnDrainCase struct {
 
 var (
 	goConnDrainTerminalError = errors.New("terminal GoConn read error")
-	goConnDrainEOF           = io.EOF
 )
 
 // newGoConnDrainFixture creates only the state the locked read loops touch. The engine is a bare
@@ -80,7 +78,7 @@ func deliverGoConnDrainTail(conn *GoConn, payload []byte) {
 
 var goConnDrainCases = []goConnDrainCase{
 	{name: "terminal-error", dead: false, drainable: false, finReceived: false, wantFinal: goConnDrainTerminalError},
-	{name: "drainable-eof", dead: true, drainable: true, finReceived: true, wantFinal: goConnDrainEOF},
+	{name: "drainable-terminal-error", dead: true, drainable: true, finReceived: true, wantFinal: goConnDrainTerminalError},
 }
 
 type goConnReadLockedResult struct {

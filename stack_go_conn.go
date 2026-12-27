@@ -639,12 +639,18 @@ func (c *GoConn) receiveResult() error {
 		// A timeout/keepalive failure must stay visible even after FIN: an
 		// EOF here means an orderly peer close and some protocol observers
 		// keep waiting for teardown. Drainable FIN only suppresses a
-		// non-timeout error while the queued tail can still be read.
+		// non-timeout error while the queued tail can still be read. Once the
+		// tail is drained the stored terminal error must surface: returning
+		// EOF here forever would mask a reset that arrived after the peer's
+		// FIN and leave a half-close observer pending until close-all.
 		var netErr net.Error
 		if errors.As(c.err, &netErr) && netErr.Timeout() {
 			return c.err
 		}
 		if !(c.drainable && c.finReceived) {
+			return c.err
+		}
+		if c.receiveAvailable.Load() <= c.consumedTail.Load() {
 			return c.err
 		}
 	}
