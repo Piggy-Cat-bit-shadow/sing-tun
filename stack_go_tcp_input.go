@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"math"
 	"net"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -172,7 +173,17 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 
 func (c *GoConn) initializeMSS() {
 	mss := c.engine.platformIO.pathMTU(c.peer.Addr) - goNetworkHeaderLength(c.ipVersion) - header.TCPMinimumSize
-	c.localMSS = uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
+	c.localMSS = goLocalMSS(mss, runtime.GOOS, c.ipVersion)
+}
+
+func goLocalMSS(mss int, goos string, ipVersion uint8) uint16 {
+	if goos == "darwin" && ipVersion == 6 {
+		// XNU in6_pseudo adds htonl(protocol + length) to the sum of 16 address
+		// words in a uint32 before folding. 0xf1ff is the first value that can
+		// overflow that addition and make the kernel reject a valid checksum.
+		mss = min(mss, 0xf1fe-int(header.TCPProtocolNumber)-header.TCPMinimumSize)
+	}
+	return uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
 }
 
 func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow, peerMSS uint16) {
