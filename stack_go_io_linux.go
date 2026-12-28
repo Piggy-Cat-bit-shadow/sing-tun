@@ -382,17 +382,31 @@ func (o *goLinuxIO) memoryReadBufferUsage() goMemoryReadBufferUsage {
 	return goMemoryReadBufferUsage{SlotsLive: usage.LiveSlots, SlotBytes: usage.LiveBytes}
 }
 
+// goFrameWriteDropped reports the write errors that mean a frame cannot be delivered and
+// must be counted as dropped rather than tearing down the connection. ENOMEM joins the
+// queue-pressure errors: a failed skb allocation is a transient memory shortage, not a
+// statement about the flow.
+func goFrameWriteDropped(errno unix.Errno) bool {
+	return errno == unix.EAGAIN || errno == unix.ENOBUFS || errno == unix.ENOMEM
+}
+
+// goDataWriteDropped is the writeData subset: EAGAIN has its own backoff branch there
+// because tun_chr_poll reports the fd writable after a backlog drop.
+func goDataWriteDropped(errno unix.Errno) bool {
+	return errno == unix.ENOBUFS || errno == unix.ENOMEM
+}
+
 func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	for {
 		errno := o.transmitFrame(frame, meta)
-		switch errno {
-		case 0:
+		switch {
+		case errno == 0:
 			return nil
-		case unix.EINTR:
+		case errno == unix.EINTR:
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
-		case unix.EAGAIN, unix.ENOBUFS:
+		case goFrameWriteDropped(errno):
 			o.device.droppedEngineFrames.record(o.device.stack.logger, "engine frames")
 			return errGoFrameDropped
 		default:
@@ -414,20 +428,20 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoCo
 	waited := time.Duration(0)
 	for {
 		errno := o.transmitFrame(frame, meta)
-		switch errno {
-		case 0:
+		switch {
+		case errno == 0:
 			return nil
-		case unix.EINTR:
+		case errno == unix.EINTR:
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
-		case unix.ENOBUFS:
+		case goDataWriteDropped(errno):
 			// Before Linux 6.6, tun_alloc_skb places the whole frame in the skb head unless the
 			// virtio header carries a header length, so a large frame needs a high-order
 			// allocation, which fails with ENOBUFS under memory fragmentation.
 			o.device.droppedDataFrames.record(o.device.stack.logger, "data frames")
 			return errGoFrameDropped
-		case unix.EAGAIN:
+		case errno == unix.EAGAIN:
 			// tun chardev writes complete into netif_rx, which drops on backlog overflow
 			// instead of reporting EAGAIN, and tun_chr_poll reports the fd always writable.
 			if o.device.closing.Load() {
@@ -652,7 +666,7 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 				continue
 			}
 		}
-		if errno == unix.EAGAIN || errno == unix.ENOBUFS {
+		if goFrameWriteDropped(errno) {
 			o.device.droppedEngineFrames.record(o.device.stack.logger, "UDP frames")
 			writeError = E.Errors(writeError, errGoFrameDropped)
 		} else if errno != 0 {
