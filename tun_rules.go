@@ -105,15 +105,21 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 	return ranges.Merge(uidRanges)
 }
 
-const autoRouteUseSubRanges = runtime.GOOS == "darwin"
-
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
+	return o.buildAutoRouteRanges(runtime.GOOS, underNetworkExtension)
+}
+
+func (o *Options) buildAutoRouteRanges(goos string, underNetworkExtension bool) ([]netip.Prefix, error) {
 	var routeRanges []netip.Prefix
+	// With forwarding enabled, Windows can send the last SYN retransmission
+	// through another interface with the same route prefix.
+	addSplitRoutes := goos == "windows" && o.AutoRoute && len(o.Inet4RouteAddress) == 0 && len(o.Inet6RouteAddress) == 0
+	useSubRanges := goos == "darwin"
 	if len(o.Inet4Address) > 0 {
 		var inet4Ranges []netip.Prefix
 		if len(o.Inet4RouteAddress) > 0 {
 			inet4Ranges = slices.Clone(o.Inet4RouteAddress)
-			if runtime.GOOS == "darwin" {
+			if goos == "darwin" {
 				for _, address := range o.Inet4Address {
 					if address.Bits() < 32 {
 						inet4Ranges = append(inet4Ranges, address.Masked())
@@ -121,7 +127,7 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				}
 			}
 		} else if o.AutoRoute {
-			if autoRouteUseSubRanges && !underNetworkExtension {
+			if useSubRanges && !underNetworkExtension {
 				inet4Ranges = []netip.Prefix{
 					netip.PrefixFrom(netip.AddrFrom4([4]byte{0: 1}), 8),
 					netip.PrefixFrom(netip.AddrFrom4([4]byte{0: 2}), 7),
@@ -135,7 +141,7 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 			} else {
 				inet4Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0)}
 			}
-		} else if runtime.GOOS == "darwin" {
+		} else if goos == "darwin" {
 			if o.InterfaceScope {
 				inet4Ranges = append(inet4Ranges, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
 			}
@@ -147,6 +153,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet4RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet4Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv4Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom4([4]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet4Range := range inet4Ranges {
@@ -166,7 +178,7 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		var inet6Ranges []netip.Prefix
 		if len(o.Inet6RouteAddress) > 0 {
 			inet6Ranges = slices.Clone(o.Inet6RouteAddress)
-			if runtime.GOOS == "darwin" {
+			if goos == "darwin" {
 				for _, address := range o.Inet6Address {
 					if address.Bits() < 128 {
 						inet6Ranges = append(inet6Ranges, address.Masked())
@@ -174,7 +186,7 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				}
 			}
 		} else if o.AutoRoute {
-			if autoRouteUseSubRanges && !underNetworkExtension {
+			if useSubRanges && !underNetworkExtension {
 				inet6Ranges = []netip.Prefix{
 					netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 1}), 8),
 					netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 2}), 7),
@@ -188,7 +200,7 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 			} else {
 				inet6Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv6Unspecified(), 0)}
 			}
-		} else if runtime.GOOS == "darwin" {
+		} else if goos == "darwin" {
 			if o.InterfaceScope {
 				inet6Ranges = append(inet6Ranges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
 			}
@@ -200,6 +212,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet6RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet6Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv6Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet6Range := range inet6Ranges {
