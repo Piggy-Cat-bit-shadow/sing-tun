@@ -73,8 +73,13 @@ func TestLoadLibraryAndFreeWintun(t *testing.T) {
 	if loadedAddressRanges.Load() != rangeNode {
 		t.Fatal("loaded module range is not the published hook range head")
 	}
-	if module.runtimeFuncs == nil {
+	directory := module.headerDirectory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+	hasExceptionDirectory := directory.Size != 0 && directory.VirtualAddress != 0
+	if hasExceptionDirectory && module.runtimeFuncs == nil {
 		t.Fatal("Wintun exception table was not registered")
+	}
+	if !hasExceptionDirectory && module.runtimeFuncs != nil {
+		t.Fatalf("Wintun registered exception table %p without a PE exception directory", module.runtimeFuncs)
 	}
 
 	proc, err := module.ProcAddressByName("WintunCreateAdapter")
