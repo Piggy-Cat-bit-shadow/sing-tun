@@ -463,6 +463,9 @@ func (r *autoRedirect) prepareCustomTransparentListener() error {
 }
 
 func (r *autoRedirect) startCustomRedirectPacketRelay() error {
+	if r.customRedirectPacketFD == nil {
+		return E.New("custom redirect packet callback is not configured")
+	}
 	fd, err := r.customRedirectPacketFD()
 	if err != nil {
 		return err

@@ -58,7 +58,7 @@ func (f *UDPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pac
 	data := pkt.Data()
 	payload, _ := data.PullUp(data.Size())
 	user := gVisorUserName(f.Users, pkt.Mark)
-	f.udpNat.newPacket([][]byte{payload}, source, destination, pkt, user)
+	f.udpNat.newPacket(f.udpNat.sessionKey(source, destination), [][]byte{payload}, source, destination, pkt, user)
 	return true
 }
 
