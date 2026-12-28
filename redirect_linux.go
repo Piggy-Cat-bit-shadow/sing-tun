@@ -130,6 +130,14 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		return nil, E.New("auto_redirect marks must be distinct")
 	}
 	r.configureMarks(false)
+	r.tunOptions.AutoRedirectInputMarkMask = autoRedirectNativeInputMarkMask(
+		runtime.GOOS == "android",
+		r.tunOptions.AutoRedirectInputMark,
+		r.tunOptions.AutoRedirectOutputMark,
+		r.tunOptions.AutoRedirectResetMark,
+		r.tunOptions.AutoRedirectTProxyMark,
+		r.packetMarkMask(r.tunOptions.AutoRedirectInputMark),
+	)
 	// The stack is created from a value copy of Options before Start, so the initial snapshot is
 	// published here and the live decision is shared through the pointer copied with Options.
 	// initializeBackend runs again in Start, where a nftables probe may still fall back to
@@ -709,6 +717,15 @@ func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
 		return r.outputMarkMask
 	}
 	return math.MaxUint32
+}
+
+func autoRedirectNativeInputMarkMask(android bool, inputMark, outputMark, resetMark, tproxyMark, packetMarkMask uint32) uint32 {
+	if android {
+		// configureMarks adds the tproxy bits to androidMarkMask only in Start, after the
+		// options snapshot used by the native ip rules has already been taken.
+		return inputMark | outputMark | resetMark | tproxyMark
+	}
+	return packetMarkMask
 }
 
 func (r *autoRedirect) effectiveNFQueue() uint16 {
