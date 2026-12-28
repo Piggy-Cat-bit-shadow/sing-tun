@@ -689,9 +689,10 @@ func (r *autoRedirect) configureMarks(enableTProxy bool) {
 	resetMark := r.tunOptions.AutoRedirectResetMark
 	ctMarkMask := inputMark | outputMark
 	tunFlowMark := ctMarkMask
-	if tunFlowMark == inputMark {
+	switch tunFlowMark {
+	case inputMark:
 		tunFlowMark = ctMarkMask &^ outputMark
-	} else if tunFlowMark == outputMark {
+	case outputMark:
 		tunFlowMark = ctMarkMask &^ inputMark
 	}
 	tproxyMark := r.tunOptions.AutoRedirectTProxyMark
