@@ -250,6 +250,7 @@ func (o *goLinuxIO) wait(timeout time.Duration, events []goSocketEvent) (bool, i
 				token:    uint32(event.Fd),
 				readable: event.Events&(unix.EPOLLIN|unix.EPOLLERR|unix.EPOLLHUP|unix.EPOLLRDHUP) != 0,
 				writable: event.Events&unix.EPOLLOUT != 0,
+				hangup:   event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0,
 			}
 			socketCount++
 		}

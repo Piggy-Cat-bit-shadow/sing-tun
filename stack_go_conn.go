@@ -290,6 +290,7 @@ type GoConn struct {
 	writing            bool
 	transmitterRunning bool
 	err                error
+	closeHandlers      []func()
 	splicePending      *goSpliceStream
 	inspection         goInspection
 	establishedSignal  chan struct{}
@@ -330,7 +331,6 @@ func (c *GoConn) initialize(engine *goEngine, key flowKey, peer M.Socksaddr, loc
 	c.closeSignal = make(chan struct{})
 	c.receiveCapacityMax = goReceiveCapacityMax
 	c.transmitCapacity = goTransmitCapacityMax
-	c.keepaliveIdle = tcpEstablishedTimeout
 	c.keepaliveInterval = goKeepaliveInterval
 	c.keepaliveCount = goKeepaliveCount
 	c.keepaliveEnabled = true
@@ -666,7 +666,25 @@ func (c *GoConn) receiveResult() error {
 	return nil
 }
 
+func (c *GoConn) NotifyClose(callback func()) {
+	c.access.Lock()
+	if c.dead || c.userClosed {
+		c.access.Unlock()
+		callback()
+		return
+	}
+	c.closeHandlers = append(c.closeHandlers, callback)
+	c.access.Unlock()
+}
+
 func (c *GoConn) wakeUser() {
+	c.access.Lock()
+	handlers := c.closeHandlers
+	c.closeHandlers = nil
+	c.access.Unlock()
+	for _, handler := range handlers {
+		go handler()
+	}
 	c.readSignal.notify()
 	c.writeSignal.notify()
 }
