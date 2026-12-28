@@ -350,11 +350,10 @@ func (s *UDPNat) unregisterClass(conn *UDPNatConn) {
 }
 
 func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
-	s.newPacket(bufferSlices, source, destination, userData, "")
+	s.newPacket(s.sessionKey(source, destination), bufferSlices, source, destination, userData, "")
 }
 
-func (s *UDPNat) newPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any, user string) {
-	key := s.sessionKey(source, destination)
+func (s *UDPNat) newPacket(key udpNatSessionKey, bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any, user string) {
 	key.user = user
 	conn, ok := s.getOrCreate(key, source, destination, userData, nil)
 	if !ok {

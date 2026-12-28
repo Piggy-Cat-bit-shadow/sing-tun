@@ -217,7 +217,7 @@ func TestUDPNatSessionsAreIsolatedByUser(t *testing.T) {
 	destination := M.SocksaddrFrom(netip.MustParseAddr("203.0.113.9"), 443)
 	send := func(user string) {
 		t.Helper()
-		nat.newPacket([][]byte{[]byte("payload")}, source, destination, nil, user)
+		nat.newPacket(nat.sessionKey(source, destination), [][]byte{[]byte("payload")}, source, destination, nil, user)
 	}
 
 	send("alice")

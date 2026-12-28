@@ -16,6 +16,7 @@ import (
 )
 
 type closeTestHandler struct {
+	AutoRedirectHandler
 	accepted chan struct{}
 }
 
