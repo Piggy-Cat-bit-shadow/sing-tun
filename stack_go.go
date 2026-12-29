@@ -53,6 +53,7 @@ type Go struct {
 	closed           atomic.Bool
 	validateChecksum bool
 	forwardMulticast bool
+	forwardLoopback  bool
 	// tunFailureHandler is the embedding application's sink for the first unexpected engine
 	// exit of this stack, captured from the context at construction. tunFailureOnce is what
 	// makes that notification per stack rather than per engine: every engine reads the same
@@ -86,6 +87,7 @@ func NewGo(options StackOptions) (*Go, error) {
 		logger:               options.Logger,
 		broadcastAddr:        BroadcastAddr(options.TunOptions.Inet4Address),
 		forwardMulticast:     options.ForwardMulticast,
+		forwardLoopback:      options.ForwardLoopback,
 		inet4LoopbackAddress: options.TunOptions.Inet4LoopbackAddress,
 		inet6LoopbackAddress: options.TunOptions.Inet6LoopbackAddress,
 		icmpTimeout:          options.ICMPTimeout,
