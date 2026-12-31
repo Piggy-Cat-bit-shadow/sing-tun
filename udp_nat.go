@@ -61,6 +61,12 @@ type UDPNatOptions struct {
 	// count alone (MaxSize) times a per-session byte cap would allow a phone-sized
 	// aggregate. Zero selects DefaultUDPNatMaxBytes.
 	MaxBytes int
+	// PacketQueueCapacity is the number of datagram slots in each session's queue.
+	// It is an internal transport capability, not a user configuration value.
+	// Each slot is one queued packet pointer; queued payload bytes remain bounded by
+	// MaxBytesPerSession and MaxBytes, and enqueue remains nonblocking. Zero selects
+	// DefaultUDPNatPacketQueueCapacity (64).
+	PacketQueueCapacity int
 
 	InterfaceFinder control.InterfaceFinder
 }
@@ -71,8 +77,9 @@ type UDPNatOptions struct {
 // IPv4 datagrams or ~170 typical 1.5 KiB ones; the shared value fits a few hundred
 // sessions with a packet or two queued each.
 const (
-	DefaultUDPNatMaxBytesPerSession = 256 << 10
-	DefaultUDPNatMaxBytes           = 8 << 20
+	DefaultUDPNatMaxBytesPerSession  = 256 << 10
+	DefaultUDPNatMaxBytes            = 8 << 20
+	DefaultUDPNatPacketQueueCapacity = 64
 )
 
 type udpNatSessionKey struct {
@@ -124,16 +131,17 @@ type UDPNat struct {
 	// maxQueuedBytes is the per-NAT shared cap; queuedBytes is what the sessions hold.
 	// The reservation is a CAS loop so the cap is a hard bound without a lock on the
 	// packet path.
-	maxQueuedBytes     int64
-	maxBytesPerSession int
-	maxSize            int
-	queuedBytes        atomic.Int64
-	sessionsCreated    atomic.Uint64
-	state              atomic.Uint32
-	lifecycleAccess    sync.Mutex
-	closeOnce          sync.Once
-	cleanupDone        chan struct{}
-	cleanupWait        sync.WaitGroup
+	maxQueuedBytes      int64
+	maxBytesPerSession  int
+	packetQueueCapacity int
+	maxSize             int
+	queuedBytes         atomic.Int64
+	sessionsCreated     atomic.Uint64
+	state               atomic.Uint32
+	lifecycleAccess     sync.Mutex
+	closeOnce           sync.Once
+	cleanupDone         chan struct{}
+	cleanupWait         sync.WaitGroup
 }
 
 func NewUDPNat(options UDPNatOptions) *UDPNat {
@@ -176,6 +184,10 @@ func NewUDPNat(options UDPNatOptions) *UDPNat {
 	service.maxBytesPerSession = options.MaxBytesPerSession
 	if service.maxBytesPerSession <= 0 {
 		service.maxBytesPerSession = DefaultUDPNatMaxBytesPerSession
+	}
+	service.packetQueueCapacity = options.PacketQueueCapacity
+	if service.packetQueueCapacity <= 0 {
+		service.packetQueueCapacity = DefaultUDPNatPacketQueueCapacity
 	}
 	service.cleanup = newUDPNatCleanupQueue(service)
 	cache.SetLifetime(options.Timeout)
@@ -407,7 +419,7 @@ func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destinati
 			key:            key,
 			writer:         writer,
 			localAddr:      source,
-			packetChan:     make(chan *N.PacketBuffer, 64),
+			packetChan:     make(chan *N.PacketBuffer, s.packetQueueCapacity),
 			maxQueuedBytes: int64(s.maxBytesPerSession),
 			doneChan:       make(chan struct{}),
 			readDeadline:   pipe.MakeDeadline(),

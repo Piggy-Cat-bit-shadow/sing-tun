@@ -27,23 +27,27 @@ const (
 )
 
 type StackOptions struct {
-	Context                context.Context
-	Tun                    Tun
-	TunOptions             Options
-	UDPTimeout             time.Duration
-	ICMPTimeout            time.Duration
-	UDPMapping             NATMapping
-	UDPFiltering           NATFiltering
-	UDPNATMax              uint32
-	Handler                Handler
-	Logger                 logger.Logger
-	ForwarderBindInterface bool
-	ForwardMulticast       bool
-	ForwardLoopback        bool
-	IncludeAllNetworks     bool
-	InterfaceFinder        control.InterfaceFinder
-	MemoryPressure         func() MemoryPressure
-	TCPCongestionControl   string
+	Context      context.Context
+	Tun          Tun
+	TunOptions   Options
+	UDPTimeout   time.Duration
+	ICMPTimeout  time.Duration
+	UDPMapping   NATMapping
+	UDPFiltering NATFiltering
+	UDPNATMax    uint32
+	// UDPNatPacketQueueCapacity is the per-session UDP NAT datagram slot bound.
+	// Zero keeps the historical default of 64. Callers may select another bounded
+	// capacity only for a stack they construct for a specific transport role.
+	UDPNatPacketQueueCapacity int
+	Handler                   Handler
+	Logger                    logger.Logger
+	ForwarderBindInterface    bool
+	ForwardMulticast          bool
+	ForwardLoopback           bool
+	IncludeAllNetworks        bool
+	InterfaceFinder           control.InterfaceFinder
+	MemoryPressure            func() MemoryPressure
+	TCPCongestionControl      string
 }
 
 func NewStack(
